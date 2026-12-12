@@ -1,6 +1,6 @@
 # Code signing policy
 
-**Lessonboard 0.1.0 Preview is unsigned.** The project is preparing to apply for free Windows code signing through [SignPath Foundation](https://signpath.org/). No certificate has been issued to this project. Published SHA-256 checksums help detect corrupted files but do not identify the publisher.
+**Lessonboard 0.1.0 Preview is unsigned.** Lessonboard has submitted an application to [SignPath Foundation](https://signpath.org/) for free Windows code signing. Approval is pending. Published SHA-256 checksums help detect corrupted files but do not identify the publisher.
 
 ## Proposed signing process
 
