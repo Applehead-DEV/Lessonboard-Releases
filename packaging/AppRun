@@ -1,0 +1,25 @@
+#!/bin/sh
+# Launch only the Python and GTK runtime inside this AppImage.
+set -eu
+base=$(CDPATH= cd -P -- "$(dirname -- "$0")" && pwd)
+runtime=$base/runtime/usr
+if [ -n "${APPIMAGE:-}" ]; then
+    export LESSONBOARD_APPIMAGE="$APPIMAGE"
+fi
+
+# WebKit and GTK discover helpers under /usr. Overlay the bundled files in a
+# private mount namespace. The system installation and user files are unchanged.
+lib=/usr/lib/x86_64-linux-gnu
+unset PYTHONHOME PYTHONPATH GIO_EXTRA_MODULES GTK_PATH GI_TYPELIB_PATH GST_PLUGIN_PATH GST_PLUGIN_PATH_1_0
+cache=${XDG_CACHE_HOME:-"$HOME/.cache"}/lessonboard
+export LD_LIBRARY_PATH="$runtime/lib/x86_64-linux-gnu"
+exec "$runtime/bin/bwrap" --bind / / --dev-bind /dev /dev --proc /proc \
+    --overlay-src /usr --overlay-src "$runtime" --ro-overlay /usr \
+    --setenv LD_LIBRARY_PATH "$lib" \
+    --setenv GI_TYPELIB_PATH "$lib/girepository-1.0" \
+    --setenv GIO_MODULE_DIR "$lib/gio/modules" \
+    --setenv GDK_PIXBUF_MODULE_FILE "$lib/gdk-pixbuf-2.0/2.10.0/loaders.cache" \
+    --setenv GST_REGISTRY_1_0 "$cache/appimage-gstreamer.bin" \
+    --setenv GST_PLUGIN_SYSTEM_PATH_1_0 "$lib/gstreamer-1.0" \
+    --setenv PYTHONPATH /usr/lib/python3/dist-packages \
+    /usr/bin/python3.13 -B -s -S "$base/lessonboard.py" "$@"

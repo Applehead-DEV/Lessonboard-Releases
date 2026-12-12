@@ -1,0 +1,26 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<style-scheme id="lessonboard-dark" name="Lessonboard Dark" version="1.0" parent-scheme="oblivion">
+  <color name="keyword" value="#FF79C6"/>
+  <color name="function" value="#66D9EF"/>
+  <color name="string" value="#98E6A4"/>
+  <color name="number" value="#FFAD66"/>
+  <color name="comment" value="#A0ADB5"/>
+
+  <style name="def:statement" foreground="keyword" bold="true"/>
+  <style name="def:type" foreground="keyword" bold="true"/>
+  <style name="def:preprocessor" foreground="keyword"/>
+  <style name="def:function" foreground="function"/>
+  <style name="def:builtin" foreground="function"/>
+  <style name="def:string" foreground="string"/>
+  <style name="def:character" foreground="string"/>
+  <style name="def:special-char" foreground="number"/>
+  <style name="def:number" foreground="number"/>
+  <style name="def:floating-point" foreground="number"/>
+  <style name="def:special-constant" foreground="number"/>
+  <style name="def:comment" foreground="comment" italic="true"/>
+  <style name="html:tag" foreground="keyword"/>
+  <style name="html:attrib-name" foreground="function"/>
+  <style name="html:attrib-value" foreground="string"/>
+  <style name="js:built-in-constructor" foreground="function"/>
+  <style name="css:keyword" foreground="string"/>
+</style-scheme>

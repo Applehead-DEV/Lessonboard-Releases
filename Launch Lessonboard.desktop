@@ -1,0 +1,7 @@
+[Desktop Entry]
+Type=Application
+Name=Launch Lessonboard
+Comment=Open Lessonboard
+Icon=x-office-presentation
+Terminal=false
+Exec=/usr/bin/python3 -c "import os, sys; from pathlib import Path; from gi.repository import Gio; project = Path.home() / 'Projects' / 'Lessonboard' / 'lessonboard.py'; script = project if project.is_file() else Path(Gio.File.new_for_commandline_arg(sys.argv[1]).get_path()).resolve().with_name('lessonboard.py'); os.execl(sys.executable, sys.executable, str(script), *sys.argv[2:])" %k %f

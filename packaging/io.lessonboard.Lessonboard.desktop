@@ -1,0 +1,10 @@
+[Desktop Entry]
+Type=Application
+Name=Lessonboard
+Comment=Teach and annotate interactive lessons
+Icon=io.lessonboard.Lessonboard
+Terminal=false
+Categories=Education;
+Exec=Lessonboard %f
+MimeType=application/x-lessonboard;
+StartupWMClass=Lessonboard
