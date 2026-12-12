@@ -1,10 +1,21 @@
-"""Build an Explorer icon from the same SVG used by the GTK window."""
+"""Generate the launcher icon and version macros from the application sources."""
 from pathlib import Path
+import runpy
 import struct
 
 import gi
 gi.require_version('GdkPixbuf', '2.0')
 from gi.repository import GdkPixbuf
+
+version = runpy.run_path('updates.py')['VERSION']
+parts = version.split('.')
+if len(parts) != 3 or any(not part.isascii() or not part.isdigit() or int(part) > 65535 for part in parts):
+    raise ValueError(f'Invalid Windows version: {version}')
+Path('lessonboard-version.h').write_text(
+    f'#define LB_VERSION {",".join(str(int(part)) for part in parts)},0\n'
+    f'#define LB_VERSION_STRING "{version}"\n',
+    encoding='ascii',
+)
 
 source = Path('packaging/io.lessonboard.Lessonboard.svg')
 sizes = (16, 24, 32, 48, 64, 128, 256)

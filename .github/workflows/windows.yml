@@ -19,9 +19,9 @@ jobs:
           pacboy: >-
             python-gobject:p python-cairo:p gtk3:p gtksourceview4:p
             poppler:p librsvg:p adwaita-icon-theme:p
-      - name: Render the application icon
+      - name: Generate the launcher icon and version information
         shell: msys2 {0}
-        run: python -I packaging/windows/icon.py
+        run: python -I packaging/windows/resources.py
       - name: Prepare Windows browser SDK and launcher
         run: |
           $ErrorActionPreference = "Stop"
@@ -51,6 +51,15 @@ jobs:
           $env:PATH = "$env:SystemRoot\System32;$env:SystemRoot"
           $env:PYTHONHOME = $null
           $env:PYTHONPATH = $null
+          $version = & "$app\runtime\bin\python.exe" -I -B -c "import runpy, sys; print(runpy.run_path(sys.argv[1])['VERSION'])" "$app\runtime\app\updates.py"
+          if ($LASTEXITCODE -ne 0 -or !$version) { throw "Cannot read packaged version" }
+          $info = (Get-Item -LiteralPath "$app\Lessonboard.exe").VersionInfo
+          if ($info.ProductName -cne 'Lessonboard' -or $info.CompanyName -cne 'Applehead-DEV' -or
+              $info.ProductVersion -cne $version -or $info.FileVersion -cne $version -or
+              $info.OriginalFilename -cne 'Lessonboard.exe') {
+            throw "Unexpected launcher metadata: $info"
+          }
+          "Verified $($info.ProductName) $version by $($info.CompanyName)" >> $env:GITHUB_STEP_SUMMARY
           & "$app\runtime\bin\python.exe" -I -u -B packaging\windows\smoke.py "$app"
           if ($LASTEXITCODE) { throw "Portable checks failed" }
           & "$app\runtime\bin\python.exe" -I -u -B packaging\windows\browsercheck.py "$app"
