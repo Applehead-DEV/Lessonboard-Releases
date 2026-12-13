@@ -103,6 +103,8 @@ class TextItem:
     pos: tuple
     fit_width: float
     key: object = field(default_factory=object)
+    group_id: str | None = field(default=None, kw_only=True)
+    group_clip: tuple | None = field(default=None, kw_only=True)  # Page-relative x, y, width, height.
     width: float | None = None
     align: str = "left"
     spans: tuple = ()
@@ -209,12 +211,12 @@ class TextDrag:
     moving: bool = False
     preview: TextItem | None = None
 
-    def transformed(self, dx, dy, geometry):
+    def transformed(self, dx, dy, geometry, *, preview=False):
         item = self.item
         ox, oy, pw, ph = geometry
         if self.action == "body":
             pos = (item.pos[0] + dx / pw, item.pos[1] + dy / ph)
-            return replace(item, pos=item.clamp(pos, geometry))
+            return replace(item, pos=pos if preview else item.clamp(pos, geometry))
 
         x, y, width, height = item.rect(geometry)
         west, north = "w" in self.action, "n" in self.action

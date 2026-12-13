@@ -40,13 +40,13 @@ class CompactCodeTests(unittest.TestCase):
 
     def test_tiled_controls_still_change_language_and_formatting(self):
         bar = self.controls
-        bar.adapt(50, compact=True)
-        self.assertEqual(tuple(bar.format_button.get_size_request()), (30, 30))
+        bar.adapt(50, side=24)
+        self.assertEqual(tuple(bar.format_button.get_size_request()), (24, 24))
         self.assertEqual(bar.get_children(), [bar.format_button])
         bar.language.set_active_id("c-sharp")
         self.window.style_code.assert_called_once_with(language="c-sharp")
         bar.toggles["wrap"].set_active(True)
         self.window.style_code.assert_called_with(wrap=True)
         bar.adapt(500)
-        self.assertEqual(tuple(bar.format_button.get_size_request()), (34, 34))
+        self.assertEqual(tuple(bar.format_button.get_size_request()), (30, 30))
         self.assertEqual(bar.language.get_active_id(), "c-sharp")

@@ -86,14 +86,20 @@ class _PreviewRow(Gtk.Box):
         self.actions.pack_start(button, True, True, 0)
         return button
 
+    def refresh_shortcuts(self):
+        host = self.sidebar.window
+        self.blank.set_tooltip_text(host.shortcut_hint("new_page", "Add blank page"))
+        self.duplicate.set_tooltip_text(host.shortcut_hint("duplicate_page", "Duplicate page"))
+
     def _make_actions(self):
         host = self.sidebar.window
         self.actions = Gtk.Box(spacing=1, homogeneous=True)
         self.up = self._action("go-up-symbolic", "Move page up", lambda p: host.reorder_preview_page(p, -1))
         self.down = self._action("go-down-symbolic", "Move page down", lambda p: host.reorder_preview_page(p, 1))
-        self._action("list-add-symbolic", "Insert blank page after", host.insert_preview_blank)
-        self._action("edit-copy-symbolic", "Duplicate page", host.duplicate_preview_page)
-        remove = self._action("list-remove-symbolic", "Remove page", host.remove_preview_page)
+        self.blank = self._action("list-add-symbolic", "Add blank page", host.insert_preview_blank)
+        self.duplicate = self._action("edit-copy-symbolic", "Duplicate page", host.duplicate_preview_page)
+        self.refresh_shortcuts()
+        remove = self._action("user-trash-symbolic", "Remove page", host.remove_preview_page)
         remove.set_tooltip_text("Remove page (Delete)")
         if isinstance(self.page.document, BlankDocument):
             self.orientation = self._action("object-rotate-right-symbolic", "Switch page orientation",

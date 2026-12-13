@@ -1,4 +1,4 @@
-# Linux preview build
+## Linux build
 
 Use a clean Debian 13 amd64 build machine. Install these build dependencies there.
 

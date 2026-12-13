@@ -6,13 +6,18 @@ import subprocess
 import sys
 
 MIME = "application/x-lessonboard"
-DESKTOP = "io.lessonboard.Lessonboard.desktop"
+APP_ID = "io.lessonboard.Lessonboard"
+DESKTOP = APP_ID + ".desktop"
+# The portable packages stage the very same SVG beside this module.
+ICON = Path(__file__).resolve().with_name(APP_ID + ".svg")
+if not ICON.is_file():
+    ICON = ICON.parent / "packaging" / ICON.name
 
 MIME_XML = f"""<?xml version="1.0" encoding="UTF-8"?>
 <mime-info xmlns="http://www.freedesktop.org/standards/shared-mime-info">
   <mime-type type="{MIME}">
     <comment>Lessonboard project</comment>
-    <icon name="x-office-presentation"/>
+    <icon name="{APP_ID}"/>
     <sub-class-of type="application/zip"/>
     <glob pattern="*.lb"/>
     <glob pattern="*.lessonboard"/>
@@ -31,17 +36,41 @@ def desktop_entry(script, *, packaged=False, extract=False):
     path = path.replace('\\', '\\\\').replace('%', '%%')
     command = "" if packaged else "/usr/bin/python3 "
     options = " --appimage-extract-and-run" if packaged and extract else ""
-    icon = DESKTOP.removesuffix(".desktop") if packaged else "x-office-presentation"
     return f"""[Desktop Entry]
 Type=Application
 Name=Lessonboard
 Comment=Open a Lessonboard project
-Icon={icon}
+Icon={APP_ID}
+StartupWMClass=Lessonboard
 Terminal=false
 Categories=Education;
 Exec={command}"{path}"{options} %f
 MimeType={MIME};
 """
+
+
+def install_icon(data):
+    target = data / "icons/hicolor/scalable/apps" / ICON.name
+    target.parent.mkdir(parents=True, exist_ok=True)
+    if not target.is_symlink() and (not target.exists() or target.read_bytes() != ICON.read_bytes()):
+        shutil.copyfile(ICON, target)
+
+
+def refresh_registered_icon():
+    """Refresh only a previously registered launcher, without touching MIME settings."""
+    data = Path(os.environ.get("XDG_DATA_HOME") or Path.home() / ".local/share")
+    launcher = data / "applications" / DESKTOP
+    if not data.is_absolute() or not launcher.is_file() or launcher.is_symlink():
+        return
+    text = launcher.read_text(encoding="utf-8")
+    lines = text.splitlines(keepends=True)
+    legacy = "Icon=x-office-presentation\n"
+    current = f"Icon={APP_ID}\n"
+    if "Name=Lessonboard\n" in lines and (current in lines or legacy in lines):
+        install_icon(data)
+        if legacy in lines:
+            lines[lines.index(legacy)] = current
+            launcher.write_text("".join(lines), encoding="utf-8")
 
 
 def register(appimage=None):
@@ -60,12 +89,9 @@ def register(appimage=None):
         # On desktops without FUSE, preserve the fallback used at registration.
         extracted = Path(os.environ.get("APPDIR", "")).name.startswith("appimage_extracted_")
         entry = desktop_entry(appimage, packaged=True, extract=extracted)
-        icon = DESKTOP.removesuffix(".desktop") + ".svg"
-        target = data / "icons/hicolor/scalable/apps"
-        target.mkdir(parents=True, exist_ok=True)
-        shutil.copyfile(Path(__file__).with_name(icon), target / icon)
     else:
         entry = desktop_entry(Path(__file__).resolve().with_name("lessonboard.py"))
+    install_icon(data)
     apps = data / "applications"
     mime = data / "mime"
     apps.mkdir(parents=True, exist_ok=True)

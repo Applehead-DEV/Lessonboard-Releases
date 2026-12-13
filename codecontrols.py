@@ -5,6 +5,7 @@ gi.require_version("Gtk", "3.0")
 from gi.repository import Gtk
 
 from codeitem import LANGUAGES
+from movegrip import TOOL_SIZE, size_buttons
 
 
 def _guides_option(language):
@@ -39,7 +40,7 @@ class CodeControls(Gtk.Box):
         self.add(self.language)
 
         self.format_button = Gtk.MenuButton(label="Aa")
-        self.format_button.set_size_request(34, 34)
+        size_buttons(TOOL_SIZE, self.format_button)
         self.format_button.get_accessible().set_name("Code formatting")
         self.format_button.set_tooltip_text("Code formatting")
         self.add(self.format_button)
@@ -60,6 +61,7 @@ class CodeControls(Gtk.Box):
         for row, (title, widget) in enumerate((("Appearance", self.theme), ("Font size", self.size),
                                                ("Indent width (spaces)", self.indent_width)), start=1):
             grid.attach(Gtk.Label(label=title, xalign=0), 0, row, 1, 1)
+            widget.set_tooltip_text(title)
             widget.get_accessible().set_name(title)
             grid.attach(widget, 1, row, 1, 1)
         self.size.connect("value-changed", lambda spin: self.change("size", spin.get_value_as_int()))
@@ -68,7 +70,7 @@ class CodeControls(Gtk.Box):
         self.toggles = {}
         for row, (name, title) in enumerate((("line_numbers", "Line numbers"), ("guides", "Indent guides"),
                                               ("wrap", "Wrap lines")), start=4):
-            toggle = Gtk.CheckButton(label=title)
+            toggle = Gtk.CheckButton(label=title, tooltip_text=title)
             toggle.connect("toggled", lambda check, field=name: self.change(field, check.get_active()))
             grid.attach(toggle, 0, row, 2, 1)
             self.toggles[name] = toggle
@@ -78,10 +80,9 @@ class CodeControls(Gtk.Box):
         self.set_no_show_all(True)
         self.hide()
 
-    def adapt(self, available, compact=False):
+    def adapt(self, available, side=TOOL_SIZE):
         """Keep a single language selector, moving it into Aa when space is tight."""
-        side = 30 if compact else 34
-        self.format_button.set_size_request(side, side)
+        size_buttons(side, self.format_button)
         width = self.language.get_preferred_width()[1] + self.get_spacing()
         inline = width + self.format_button.get_preferred_width()[1] <= available
         if inline == (self.language.get_parent() is self):

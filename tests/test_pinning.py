@@ -165,6 +165,31 @@ class PinTests(unittest.TestCase):
         self.assertIs(ed.webbar.address.get_parent(), ed.webbar)
         self.assertIs(ed.webbar.navigation.get_parent(), ed.webbar)
 
+    def test_table_pin_freezes_current_draft_and_only_visible_cells(self):
+        from pageitems import TableItem
+        from pincode import table_frame
+        table = TableItem((.12, .3), .28, .16, (("X", "hidden"), ("1", "2")), crop=(0, 0, 1, 2))
+        self.b.insert_items([table])
+        x, y, w, h = table.cell_rect(self.geo, 0, 0)
+        self.w.tables.edit(table, (x+w/2, y+h/2))
+        self.w.tables.entry.set_text("Draft")
+        self.w.code_pin.clicked()
+        original, pin = self.b.visible_items()
+        self.assertIs(type(pin), ImageItem)
+        self.assertEqual(original.cells[0], ("Draft", "hidden"))
+        self.assertEqual(original.rect(self.geo)[2:], pin.rect(self.geo)[2:])
+        expected = table_frame(self.b, original.edited(0, 1, "different"))
+        frozen = bytes(pin.surface.get_data())
+        self.assertEqual(frozen, bytes(expected.get_data()))
+        self.w.tables.edit(original, (x+w/2, y+h/2))
+        self.w.tables.entry.set_text("Next")
+        self.w.tables.finish()
+        self.assertEqual(self.b.visible_items()[0].cells[0][0], "Next")
+        self.assertEqual(frozen, bytes(pin.surface.get_data()))
+        self.w.undo()
+        self.w.undo()
+        self.assertEqual(self.b.visible_items(), (original,))
+
     def test_selected_code_pin_and_no_room(self):
         item = CodeItem("x = 4", (.1, .2), 1200, width=320)
         self.b.insert_items((item,))

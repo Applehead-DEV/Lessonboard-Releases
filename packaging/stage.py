@@ -104,7 +104,7 @@ for name in ("Atk", "cairo", "fontconfig", "freetype2", "Gdk", "GdkPixbuf", "Gdk
         include(lib / "girepository-1.0" / path.name)
 
 for name in ("libgtk-3.so.0", "libgtksourceview-4.so.0", "libpoppler-glib.so.8",
-             "libwebkit2gtk-4.1.so.0", "libGLESv2.so.2", "libportal.so.1"):
+             "libwebkit2gtk-4.1.so.0", "libGLESv2.so.2", "libportal.so.1", "libpulse-simple.so.0"):
     include(lib / name)
 
 # Include the transitive ELF dependencies, keeping the machine's C library and GPU drivers.

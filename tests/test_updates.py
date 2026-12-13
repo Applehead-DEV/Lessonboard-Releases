@@ -9,7 +9,7 @@ from zipfile import ZipFile
 import updates
 
 
-def candidate(data, name=updates.LINUX, tag="v0.2.0"):
+def candidate(data, name=updates.LINUX, tag="v0.10.0"):
     asset = dict(name=name, digest="sha256:" + hashlib.sha256(data).hexdigest(), size=len(data),
                  browser_download_url=f"{updates.RELEASES}/download/{tag}/{name}")
     return dict(tag_name=tag, draft=False, prerelease=False, assets=[asset])
@@ -20,6 +20,18 @@ class UpdateTests(TestCase):
         tmp = TemporaryDirectory()
         self.addCleanup(tmp.cleanup)
         self.root = Path(tmp.name)
+
+    def test_alpha_only_updates_to_public_releases(self):
+        for name in (updates.LINUX, updates.WINDOWS):
+            with patch.object(updates, "VERSION", "0.2.0-alpha"):
+                self.assertIsNone(updates.parse_release(candidate(b"x", name, "v0.1.9"), name))
+                release = updates.parse_release(candidate(b"x", name, "v0.2.0"), name)
+                self.assertEqual(release.version, "0.2.0")
+                self.assertTrue(release.url.startswith("https://github.com/Applehead-DEV/Lessonboard-Releases/"))
+                with self.assertRaises(ValueError):
+                    updates.parse_release(candidate(b"x", name, "v0.3.0-alpha"), name)
+            with patch.object(updates, "VERSION", "0.2.0"):
+                self.assertIsNone(updates.parse_release(candidate(b"x", name, "v0.2.0"), name))
 
     def test_published_releases_only(self):
         self.assertIsNone(updates.parse_release(candidate(b"x", tag="v0.1.0"), updates.LINUX))

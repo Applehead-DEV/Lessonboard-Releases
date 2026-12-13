@@ -1,6 +1,6 @@
 # Lessonboard privacy policy
 
-This describes the desktop app in the 0.1.0 preview.
+This describes the desktop app in the 0.2.0.
 
 ## Lessons and local files
 

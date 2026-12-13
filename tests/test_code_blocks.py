@@ -869,6 +869,30 @@ class CodeBlockTests(unittest.TestCase):
         w.redo()
         self.assertEqual(self.board.visible_items(), (created,))
 
+    def test_grip_moves_active_code_without_losing_edits(self):
+        from types import SimpleNamespace
+        from codeitem import source_api
+        if source_api() is None:
+            self.skipTest("GtkSourceView 4 introspection data unavailable")
+        block = self.block()
+        self.board.insert_items([block])
+        editor, mover = self.window.code_editor, self.window.mover
+        editor.open(block)
+        editor.buffer.insert_at_cursor("# end")
+        buf = editor.buffer
+        start = SimpleNamespace(button=1, x_root=100, y_root=150)
+        end = SimpleNamespace(button=1, x_root=155, y_root=180)
+        mover.begin(mover.grip, start)
+        mover.move(mover.grip, end)
+        mover.end(mover.grip, end)
+        self.assertIs(buf, editor.buffer)
+        self.assertNotEqual(editor.draft.pos, block.pos)
+        self.assertEqual(editor.draft.text, SOURCE + "# end")
+        self.window.undo()
+        saved, = self.board.visible_items()
+        self.assertEqual(saved.text, SOURCE + "# end")
+        self.assertEqual(saved.pos, block.pos)
+
     def test_plain_text_guides_and_last_settings(self):
         from codecontrols import code_defaults
         from preferences import Preferences

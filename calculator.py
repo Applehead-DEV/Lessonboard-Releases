@@ -7,8 +7,9 @@ import cairo
 import gi
 gi.require_version("Gtk", "3.0")
 gi.require_version("Gdk", "3.0")
-from gi.repository import Gdk, GLib, Gtk
+from gi.repository import Gdk, GLib, GObject, Gtk
 
+from movegrip import TOOL_SIZE, move_handle, size_buttons, toolbar_side
 from calculatorframe import CalculatorFrame, transformed
 from pageitems import CalculatorItem, ItemChange, WebItem, WebKey
 from preferences import DESMOS_VERSIONS
@@ -16,6 +17,7 @@ if sys.platform == "win32":
     from windowsengine import create_engine
 else:
     from webkitengine import create_engine
+from imagecrop import clip_rect
 from webzoom import MAX_NATIVE_EDGE, Magnifier, visible_rect
 from webbar import HOME, WebBar, is_web_url
 
@@ -61,22 +63,18 @@ class CalculatorEditor:
         self.overlay.connect("get-child-position", self._position)
         self.board.connect("size-allocate", lambda *_: self.reposition())
         self.press = self.drag = self.start = None
-        self.controls = None
+        self.controls = self.controls_host = None
         self.scaling = False
 
     def _make_controls(self):
         self.controls = Gtk.Box()
         self.controls.get_style_context().add_class("shape-appearance")
-        self.grip = Gtk.EventBox()
-        self.grip.set_size_request(26, 26)
-        self.grip.set_tooltip_text("Move block")
-        self.grip.add(Gtk.Image.new_from_icon_name("view-grid-symbolic", Gtk.IconSize.BUTTON))
-        self.grip.connect("realize", lambda widget: widget.get_window().set_cursor(
-            Gdk.Cursor.new_from_name(widget.get_display(), "move")))
+        self.controls.get_style_context().add_class("floating")
+        self.grip = move_handle("Move block")
         self.controls.add(self.grip)
         self.zoom_tools = Gtk.Box()
         self.controls.add(self.zoom_tools)
-        for icon, label in (("zoom-out", "Zoom out inside block"), ("zoom-in", "Zoom in inside block")):
+        for icon, label in (("zoom-out", "Zoom out"), ("zoom-in", "Zoom in")):
             button = Gtk.Button.new_from_icon_name(icon+"-symbolic", Gtk.IconSize.BUTTON)
             button.set_tooltip_text(label)
             button.get_accessible().set_name(label)
@@ -93,6 +91,10 @@ class CalculatorEditor:
         self.controls.add(self.version)
         self.webbar = WebBar(self)
         self.controls.pack_start(self.webbar, True, True, 0)
+        self.control_side = None
+        self.control_font = Gtk.CssProvider()
+        for field in (self.version, self.webbar.address):
+            field.get_style_context().add_provider(self.control_font, Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION)
         self.more = Gtk.MenuButton()
         self.more.set_image(Gtk.Image.new_from_icon_name("view-more-horizontal-symbolic", Gtk.IconSize.BUTTON))
         self.more.set_tooltip_text("More controls")
@@ -104,10 +106,15 @@ class CalculatorEditor:
         self.overflow.show()
         self.more.set_popover(self.extra)
         self.controls.pack_end(self.more, False, False, 0)
-        self.overlay.add_overlay(self.controls)
+        # Give the floating strip its own event window for GTK tooltip lookup.
+        self.controls_host = Gtk.EventBox()
+        self.controls_host.set_no_show_all(True)
+        self.controls_host.add(self.controls)
+        self.overlay.add_overlay(self.controls_host)
         self.controls.show_all()
         self.controls.set_no_show_all(True)
         self.controls.hide()
+        self.controls.bind_property("visible", self.controls_host, "visible", GObject.BindingFlags.SYNC_CREATE)
 
     def _adapt_controls(self, width):
         # Only move whole groups when crossing a size threshold. Keep the
@@ -115,10 +122,14 @@ class CalculatorEditor:
         web = self.webbar
         browser = self.active.browser
         available = min(width, self.board._size()[0])
-        narrow = available < 480
-        context = self.controls.get_style_context()
-        if narrow != context.has_class("narrow"):
-            (context.add_class if narrow else context.remove_class)("narrow")
+        side = toolbar_side(width, self.board._size())
+        if self.control_side != side:
+            # Use the same 80–100% range as the icons, relative to the user's
+            # system font even when either field moves into the overflow menu.
+            self.control_side = side
+            self.control_font.load_from_data(f"* {{ font-size: {side / TOOL_SIZE:.0%}; }}".encode())
+        size_buttons(side, self.grip, self.pin_button, self.more,
+                     *self.zoom_tools, *web.navigation, *web.extras)
         groups = ((web.address, web, 1), (self.zoom_tools, self.controls, 1),
                   (web.navigation, web, 0), (web.extras, web, 2)) if browser else (
                   (self.zoom_tools, self.controls, 1), (self.version, self.controls, 3))
@@ -126,7 +137,7 @@ class CalculatorEditor:
         widths = [widget.get_preferred_width()[1] for widget, _, _ in groups]
         count = len(groups)
         if sum(widths) > room:
-            room -= 38
+            room -= side
             while count and sum(widths[:count]) > room:
                 count -= 1
         for index, (widget, inline, order) in enumerate(groups):
@@ -289,7 +300,7 @@ class CalculatorEditor:
         if self.active:
             event = gesture.get_last_event(gesture.get_current_sequence())
             target = Gtk.get_event_widget(event) if event else None
-            if target and (target == self.controls or target.is_ancestor(self.controls)
+            if target and (target == self.controls_host or target.is_ancestor(self.controls_host)
                            or target == self.extra or target.is_ancestor(self.extra)):
                 return
             if target and target != self.active.host and not target.is_ancestor(self.active.host):
@@ -319,6 +330,7 @@ class CalculatorEditor:
             return
         gesture.set_state(Gtk.EventSequenceState.CLAIMED)
         self.start = self.item, action
+        self.move_origin = x, y
         if self.active.browser and action in ("n", "s", "e", "w", "nw", "ne", "sw", "se"):
             # Keep the media surface mapped. A WebKit snapshot or a stream of
             # video reallocations during the drag can stall the web process.
@@ -356,12 +368,14 @@ class CalculatorEditor:
             self.reposition()
             self.board.queue_draw()
 
-    def _update(self, gesture, dx, dy):
+    def _update(self, gesture, dx, dy, *, final=False):
         if not self.start:
             return
         initial, action = self.start
+        if action == "move":
+            self.board.trash.track(self.move_origin, dx, dy, item=initial)
         geo = self.board._geometry()
-        draft = transformed(initial, geo, action, dx, dy)
+        draft = transformed(initial, geo, action, dx, dy, preview=not final)
         if self._fits(draft, geo):
             self.item = self.board.calculator_frame.item = draft
             if self.scaling:
@@ -382,8 +396,12 @@ class CalculatorEditor:
     def _end(self, gesture, dx, dy):
         if not self.start:
             return
-        self._update(gesture, dx, dy)
-        initial, _ = self.start
+        self._update(gesture, dx, dy, final=True)
+        initial, action = self.start
+        if action == "move" and (target := self.board.trash.drop()):
+            self.finish(select=True)
+            target()
+            return
         self.start = None
         self._end_preview()
         if (initial.viewport(self.board._geometry()) != self.item.viewport(self.board._geometry())
@@ -397,6 +415,8 @@ class CalculatorEditor:
 
     def _cancel(self, *_):
         if self.start:
+            if self.start[1] == "move":
+                self.board.trash.reset()
             self.item = self.board.calculator_frame.item = self.start[0]
             self.start = None
             self._end_preview()
@@ -411,7 +431,7 @@ class CalculatorEditor:
             max(width, height) * (tab or self.active).view.get_scale_factor() <= MAX_NATIVE_EDGE)
 
     def _position(self, overlay, child, allocation):
-        if child == self.controls and self.active:
+        if self.active and child in (self.controls_host, self.controls):
             _, size = child.get_preferred_size()
             width = size.width
             if self.active.browser and self.webbar.address.get_parent() == self.webbar:
@@ -523,7 +543,22 @@ class CalculatorEditor:
         self._place(self.active, self.item)
 
     def _place(self, tab, item):
-        rect, offset, width = item.viewport(self.board._geometry())
+        geometry = self.board._geometry()
+        rect, offset, width = item.viewport(geometry)
+        if item.group_clip:
+            # Clip the native video host as well as its still frame. Keep the
+            # original browser layout and playback session behind the crop.
+            x, y, w, h = rect
+            left, top, cw, ch = clip_rect(item.group_clip, geometry)
+            right, bottom = min(x+w, round(left+cw)), min(y+h, round(top+ch))
+            left, top = max(x, round(left)), max(y, round(top))
+            if right <= left or bottom <= top:
+                tab.hide_magnifier()
+                self.positions[tab.host] = (-799, -499, 800, 500)
+                self.overlay.queue_allocate()
+                return
+            offset = offset[0]+x-left, offset[1]+y-top
+            rect = left, top, right-left, bottom-top
         tab.layout_width, tab.layout_height = item.layout_width, item.layout_height
         height = width * item.layout_height / item.layout_width
         scale = tab.view.get_scale_factor()
@@ -628,6 +663,7 @@ class BrowserTab:
         label.set_justify(Gtk.Justification.CENTER)
         error.pack_start(label, False, False, 0)
         retry = Gtk.Button(label="Try again")
+        retry.set_tooltip_text("Retry")
         retry.set_halign(Gtk.Align.CENTER)
         retry.get_style_context().add_class("primary")
         retry.connect("clicked", lambda *_: self.load())

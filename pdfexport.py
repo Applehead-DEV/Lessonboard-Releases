@@ -9,7 +9,8 @@ import cairo
 from canvas import BoardCanvas, paint_layers
 from codeitem import CodeItem, block_metrics
 from documents import BlankDocument, PdfDocument
-from pageitems import ImageItem
+from pageitems import ImageItem, clip_group
+from imagecrop import clip_rect
 
 
 def _background(surface, document, number):
@@ -62,6 +63,7 @@ def _paint_crop(cr, item, geometry):
     x, y, width, height = item.rect(geometry)
     cr.save()
     cr.translate(x, y)
+    item.orient(cr, width, height)
     cr.scale(width / crop.get_width(), height / crop.get_height())
     cr.set_source_surface(crop)
     cr.paint()
@@ -70,6 +72,9 @@ def _paint_crop(cr, item, geometry):
 
 def paint_static_item(cr, geometry, item, code_positions=None):
     """Draw an item in whole-page coordinates without editing controls."""
+    if item.group_clip:
+        cr.save()
+        clip_group(cr, item, geometry)
     if isinstance(item, CodeItem):
         reading = None
         if code_positions and item.key in code_positions:
@@ -84,6 +89,36 @@ def paint_static_item(cr, geometry, item, code_positions=None):
         item.paint(cr, geometry, reflow_preview=True, reading=reading)
     else:
         item.paint(cr, geometry)
+    if item.group_clip:
+        cr.restore()
+
+
+def _paint_group_member(cr, item, geometry, code_positions):
+    # PDF clipping alone can leak hidden pixels or selectable text. Render
+    # only the intersection for partially visible objects. Leave complete
+    # objects as vectors, including searchable text and cell values.
+    from parkpreview import _box
+    from pincode import _frame
+    x, y, w, h = clip_rect(item.group_clip, geometry)
+    left, top, right, bottom = _box(item, geometry, source=True)
+    if x <= left and y <= top and x+w >= right and y+h >= bottom:
+        if isinstance(item, ImageItem) and item.crop:
+            _paint_crop(cr, item, geometry)
+        else:
+            paint_static_item(cr, geometry, item, code_positions)
+        return
+    left, top = max(x, left), max(y, top)
+    w, h = min(x+w, right)-left, min(y+h, bottom)-top
+    if w <= 0 or h <= 0:
+        return
+    image, cropped = _frame((left, top, w, h))
+    paint_static_item(cropped, geometry, item, code_positions)
+    cr.save()
+    cr.translate(left, top)
+    cr.scale(w/image.get_width(), h/image.get_height())
+    cr.set_source_surface(image)
+    cr.paint()
+    cr.restore()
 
 
 def _paint_page(surface, document, number, operations, code_positions=None):
@@ -96,6 +131,8 @@ def _paint_page(surface, document, number, operations, code_positions=None):
                 BoardCanvas._paint_ink(cr, geometry, stroke)
             cr.pop_group_to_source()
             cr.paint()
+        elif item.group_clip:
+            _paint_group_member(cr, item, geometry, code_positions)
         elif isinstance(item, ImageItem) and item.crop:
             _paint_crop(cr, item, geometry)
         else:

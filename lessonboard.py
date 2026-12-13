@@ -14,11 +14,11 @@ try:
     gi.require_version("Gdk", "3.0")
     gi.require_version("Poppler", "0.18")
     gi.require_foreign("cairo")
-    from gi.repository import Gdk, Gio, GLib, Gtk, Pango
+    from gi.repository import Gdk, GdkPixbuf, Gio, GLib, GObject, Gtk, Pango
     from boardclipboard import SelectionSnapshot
-    from canvas import BoardCanvas, OrientationChange, layer_order
+    from canvas import BoardCanvas, OrientationChange, Park, RestorePark, Stroke, layer_order, parked_groups
     from fullscreenbars import FullscreenBars
-    from colorpicker import choose_color, color_hex, draw_swatch, fixed_color_buttons, rgba
+    from colorpicker import choose_color, color_hex, draw_swatch, fixed_color_buttons, rgba, swatch_chip
     from documents import BlankDocument, PdfDocument, open_document
     from insertion import PageInsertion
     from pagesidebar import PageSidebar
@@ -29,42 +29,48 @@ except (ImportError, ValueError) as error:
     sys.exit(f"Lessonboard needs system Python with GTK 3, PyGObject, Pycairo and Poppler.\n{error}\nSee README.md for setup.")
 
 from lineitem import STYLES
-from pageitems import CalculatorItem, CodeItem, ItemChange, PageAddition as BoardContent, WebItem
+from pageitems import CalculatorItem, CodeItem, ItemChange, PageAddition as BoardContent, TableItem, WebItem
 from calculator import CalculatorEditor
 from codeitem import SnippetWidths, set_app_theme
 from codecontrols import CodeControls, code_defaults
 from codeeditor import CodeEditor
 from selection import GroupChange
-from shapes import SHAPES
+from shapes import AXES, SHAPES
 from preferences import MAX_PEN_WIDTH, Preferences
-from shortcuts import COMMANDS, Shortcuts, cancel_on_escape
+from shortcuts import ARROW_STEPS, COMMANDS, Shortcuts, cancel_on_escape, dialog_button
 from lessonfiles import LessonFiles, PROJECT_SUFFIXES
+from register_files import APP_ID, ICON, refresh_registered_icon
 from pinning import SnapshotPins
+from parking import Parking
+from parktabs import ParkTabs
+from movegrip import SelectionMover, size_buttons, toolbar_side, SelectionTrash
+from tabletool import TableTool
+from timers import Timers, CSS as TIMER_CSS
 
 HORIZONTAL = Gtk.Orientation.HORIZONTAL
 VERTICAL = Gtk.Orientation.VERTICAL
 CSS = b"""
+.lesson button.trash-over image, .lesson.dark button.trash-over image { color: white; }
 button, entry, spinbutton, combobox box.linked, popover, menu, menuitem, tooltip,
 colorswatch, colorswatch overlay, scale trough, scale highlight, scale slider,
 decoration, headerbar { border-radius: 2px; }
 .lesson { background: #e5eae3; color: #233a2e; }
 .lesson .bar, .lesson .foot, .lesson .tools { background: #fafcf8; color: #233a2e; }
 .lesson .bar { padding: 2px 8px; border-bottom: 1px solid #ccd5cc; }
+.lesson .lesson-files button { min-height: 26px; padding: 1px 9px; }
+.lesson.compact .lesson-files button { min-height: 22px; padding: 1px 5px; font-size: .93em; }
 .lesson .foot { padding: 1px 6px; border-top: 1px solid #ccd5cc; }
 .lesson .zoom-percent { min-height: 0; min-width: 0; padding: 0 2px; color: inherit;
  background: transparent; border: 1px solid transparent; border-radius: 2px; box-shadow: none; }
 .lesson .zoom-percent:hover, .lesson .zoom-percent:focus { border-color: #8496aa; }
 .lesson .shape-appearance { background-color: #fafcf8; border: 1px solid #bfcdbf; border-radius: 2px; padding: 2px; }
 .lesson .shape-appearance button { min-width: 30px; min-height: 30px; padding: 1px; }
-.lesson.compact .shape-appearance button, .lesson .shape-appearance.narrow button {
- min-height: 24px; min-width: 24px; padding: 1px; }
-.lesson.compact .shape-appearance entry, .lesson .shape-appearance.narrow entry {
- min-height: 24px; padding: 1px 4px; }
+.lesson .shape-appearance.floating { padding: 1px; }
+.lesson .shape-appearance.floating button { min-height: 20px; min-width: 20px; padding: 0; }
+.lesson .shape-appearance.floating entry { min-height: 20px; padding: 0 4px; }
 .lesson .tools { padding: 2px; border: 1px solid #d3dcd3; }
 .lesson label { color: #263d32; }
-.lesson .brand { font-weight: bold; }
 .lesson .filename { color: #52675a; }
-.lesson .logo { color: #286342; }
 .lesson button { background-image: none; background-color: transparent; color: #2f4739;
  border: 1px solid transparent; border-radius: 2px; box-shadow: none; text-shadow: none; }
 .lesson .bar button, .lesson .foot button, .lesson .tools button {
@@ -85,14 +91,15 @@ decoration, headerbar { border-radius: 2px; }
 .lesson .status { padding: 4px 8px; border-radius: 2px; }
 .lesson.compact .bar, .lesson.compact .foot { padding: 1px 3px; }
 .lesson.compact .tools { padding: 1px; }
+.lesson .tools.main-tools button { min-width: 30px; min-height: 30px; padding: 0; }
 .lesson.compact .bar button, .lesson.compact .foot button, .lesson.compact .tools button {
  min-height: 1.35em; min-width: 1.35em; padding: 0 2px; }
+.lesson.compact .tools.main-tools button { min-width: 26px; min-height: 26px; padding: 0; }
 .lesson.dark { background-color: #171d27; color: #e5ebf5; }
 .lesson.dark .bar, .lesson.dark .foot, .lesson.dark .tools, .lesson.dark .shape-appearance {
  background-color: #202732; border-color: #354153; color: #e5ebf5; }
 .lesson.dark label, .lesson.dark button { color: #e5ebf5; }
 .lesson.dark .filename { color: #b0bdd0; }
-.lesson.dark .logo { color: #a1c2ee; }
 .lesson.dark button.action { border-color: #516179; }
 .lesson.dark button:hover, .lesson.dark button:checked, .lesson.dark button.selected-tool { background-color: #35465e; }
 .lesson.dark button.primary { background-color: #395578; color: #f5f8ff; }
@@ -160,10 +167,7 @@ class LessonWindow(Gtk.ApplicationWindow):
         if monitor:
             area = monitor.get_workarea()
             self.set_default_size(round(area.width * 0.82), round(area.height * 0.82))
-        if os.environ.get("LESSONBOARD_APPIMAGE") or os.environ.get("LESSONBOARD_WINDOWS_EXE"):
-            self.set_icon_from_file(str(Path(__file__).with_name("io.lessonboard.Lessonboard.svg")))
-        else:
-            self.set_icon_name("x-office-presentation")
+        self.set_icon_from_file(str(ICON))
         style(self, "lesson")
         self.prefs = preferences or Preferences()
         self.shortcuts = Shortcuts(self.prefs.shortcuts)
@@ -196,16 +200,24 @@ class LessonWindow(Gtk.ApplicationWindow):
         self.update_ink()
         self.pins = SnapshotPins(self)
         self.files = LessonFiles(self)
+        self.timers = None
         self.build_ui()
+        self.board.trash = SelectionTrash(self)
+        self.timers = Timers(self)
+        self.tables = TableTool(self, local_icon)
         self.calculator = CalculatorEditor(self)
         self.board.on_edit_calculator = self.calculator.open
         self.code_editor = CodeEditor(self)
         self.text_overlay = PageTextOverlay(self)
         self.text_controls = self.text_overlay.controls
-        self.refresh_shortcut_hints()
         self.insertion = PageInsertion(self)
         self.fullscreen_bars = FullscreenBars(self, local_icon)
         self.page_sidebar = PageSidebar(self)
+        self.board.parking = Parking(self)
+        self.park_tabs = ParkTabs(self)
+        self.refresh_shortcut_hints()
+        self.board.on_park_view_changed = self.park_tabs.reposition
+        self._tab_page = None
         self.arrow_key = None
         self._held_deletes = {}
         self.apply_theme()
@@ -214,7 +226,7 @@ class LessonWindow(Gtk.ApplicationWindow):
         self.connect("focus-out-event", self.window_blurred)
         self.connect_after("set-focus", self.zoom_focus_changed)
         self.connect("window-state-event", self.window_state)
-        self.connect("size-allocate", self.adapt_bars)
+        self.connect("configure-event", self.window_configured)
         self.connect("destroy", self.cleanup)
         self.show_all()
         self.notice.hide()
@@ -243,16 +255,17 @@ class LessonWindow(Gtk.ApplicationWindow):
         right = Gtk.Box(spacing=6)
         self.header.pack_start(left, True, True, 0)
         self.header.pack_end(right, False, False, 0)
-        left.pack_start(style(Gtk.Image.new_from_icon_name("x-office-presentation-symbolic", Gtk.IconSize.BUTTON), "logo"), False, False, 0)
-        self.brand = style(Gtk.Label(label="Lessonboard"), "brand")
-        self.brand.set_ellipsize(Pango.EllipsizeMode.END)
+        logo = Gio.FileIcon.new(Gio.File.new_for_path(str(ICON)))
+        self.brand = Gtk.Image.new_from_gicon(logo, Gtk.IconSize.BUTTON)
+        self.brand.set_pixel_size(26)
+        self.brand.get_accessible().set_name("Lessonboard")
         left.pack_start(self.brand, False, False, 0)
         self.header_separator = Gtk.Separator(orientation=VERTICAL)
         left.pack_start(self.header_separator, False, False, 1)
         self.file_label = style(Gtk.Label(xalign=0), "filename")
         self.file_label.set_ellipsize(Pango.EllipsizeMode.MIDDLE)
         left.pack_start(self.file_label, True, True, 0)
-        self.present_button = style(button("view-fullscreen-symbolic", "Present fullscreen (F11)", self.toggle_fullscreen), "primary")
+        self.present_button = style(button("view-fullscreen-symbolic", "Full screen", self.toggle_fullscreen), "primary")
         self.theme_button = Gtk.Button()
         self.theme_button.connect("clicked", self.toggle_theme)
         if sys.platform == "win32":
@@ -263,7 +276,8 @@ class LessonWindow(Gtk.ApplicationWindow):
                             style(button("window-close-symbolic", "Close", self.close), "window-close")):
                 self.window_controls.add(control)
             right.pack_end(self.window_controls, False, False, 0)
-        for control in (self.theme_button, self.present_button, self.files.menu()):
+        self.timer_button = button("alarm-symbolic", "Timer", lambda: self.timers.open())
+        for control in (self.theme_button, self.present_button, self.files.menu(), self.timer_button):
             right.pack_end(control, False, False, 0)
         if sys.platform == "win32":
             self.get_titlebar().show_all()
@@ -272,30 +286,41 @@ class LessonWindow(Gtk.ApplicationWindow):
         middle = Gtk.Box(orientation=VERTICAL if at_top else HORIZONTAL)
         self.middle = middle
         root.pack_start(middle, True, True, 0)
-        self.tools = style(Gtk.Box(orientation=HORIZONTAL if at_top else VERTICAL, spacing=5), "tools")
-        self.pointer_button = button(local_icon("pointer"), "Pointer (V)\nSelect, move, or resize annotations.",
+        self.tools = style(Gtk.Box(orientation=HORIZONTAL if at_top else VERTICAL, spacing=2), "tools")
+        style(self.tools, "main-tools")
+        self.pointer_button = button(local_icon("pointer"), "Pointer",
                                      lambda: self.select_tool("pointer"))
         self.pen_button = self.tool_settings(False)
         self.eraser_button = self.tool_settings(True)
-        self.text_button = button(local_icon("text-box"), "Text box (T)\nClick to add or select. Double-click to edit.",
+        self.text_button = button(local_icon("text-box"), "Text",
                                   lambda: self.select_tool("text"))
-        self.code_button = button(local_icon("code"), "Code block — tap or drag to place",
+        self.insert_table_button = Gtk.MenuButton()
+        self.insert_table_button.add(Gtk.Image.new_from_icon_name("view-grid-symbolic", Gtk.IconSize.BUTTON))
+        self.insert_table_button.set_tooltip_text("Table")
+        self.insert_table_button.get_accessible().set_name("Table")
+        self.code_button = button(local_icon("code"), "Code",
                                   lambda: self.select_tool("code"))
-        self.calculator_button = button(local_icon("calculator"), "Insert Desmos calculator",
+        self.calculator_button = button(local_icon("calculator"), "Desmos",
                                         lambda: self.calculator.insert())
-        self.browser_button = button(local_icon("browser"), "Insert browser",
+        self.browser_button = button(local_icon("browser"), "Browser",
                                      lambda: self.calculator.insert(browser=True))
         self.board.on_new_code = self.new_code
         self.board.on_edit_code = self.edit_code
-        self.pan_button = button(local_icon("pan"), "Pan the page", lambda: self.select_tool("pan"))
+        self.pan_button = button(local_icon("pan"), "Pan", lambda: self.select_tool("pan"))
         self.line_button = self.line_settings()
         self.shape_button = self.shape_settings()
         self.board.on_placement_canceled = lambda: self.message("")
         self.board.on_shape_created = lambda: self.select_tool("pointer")
         self.add_page_button = self.page_settings()
+        self.tool_menus = (self.pen_button, self.eraser_button, self.line_button,
+                           self.shape_button, self.insert_table_button, self.add_page_button)
+        direction = {"left": Gtk.ArrowType.RIGHT, "right": Gtk.ArrowType.LEFT, "top": Gtk.ArrowType.DOWN}
+        for menu in self.tool_menus:
+            menu.set_direction(direction[self.prefs.toolbar])
+            menu.connect("toggled", self.exclusive_tool_menu)
         for control in (self.add_page_button, self.pointer_button, self.pen_button, self.line_button, self.eraser_button,
-                        self.shape_button, self.text_button, self.code_button, self.calculator_button,
-                        self.browser_button, self.pan_button):
+                        self.shape_button, self.text_button, self.insert_table_button, self.code_button,
+                        self.calculator_button, self.browser_button, self.pan_button):
             self.tools.pack_start(control, False, False, 0)
 
         self.select_tool(self.tool)
@@ -305,7 +330,10 @@ class LessonWindow(Gtk.ApplicationWindow):
             middle.pack_start(self.tools, False, False, 0)
         overlay = Gtk.Overlay()
         self.overlay = overlay
-        middle.pack_start(overlay, True, True, 0)
+        viewport = Gtk.Box()
+        middle.pack_start(viewport, True, True, 0)
+        viewport.pack_start(overlay, True, True, 0)
+        viewport.pack_end(self.board.scroll_cue, False, False, 0)
         overlay.add(self.board)
         self.add_selection_controls()
         self.empty_label = Gtk.Label(label="Import a PDF or image, or add a blank page.")
@@ -328,7 +356,7 @@ class LessonWindow(Gtk.ApplicationWindow):
         self.page_label.set_ellipsize(Pango.EllipsizeMode.END)
         self.pages_button = Gtk.Button()
         self.pages_button.add(self.page_label)
-        self.pages_button.set_tooltip_text("Show or hide page previews")
+        self.pages_button.set_tooltip_text("Page previews")
         self.pages_button.get_accessible().set_name("Page previews")
         self.pages_button.connect("clicked", lambda *_: self.page_sidebar.toggle())
         self.actions_button = self.board_actions()
@@ -336,7 +364,7 @@ class LessonWindow(Gtk.ApplicationWindow):
             self.footer.pack_start(widget, False, False, 0)
         history = Gtk.Box(spacing=2)
         self.undo_button = button("edit-undo-symbolic", "Undo (Ctrl+Z)", self.undo)
-        self.clear_button = button(local_icon("broom"), "Clear all annotations on this page (Ctrl+Shift+Delete)", self.clear_ink)
+        self.clear_button = button(local_icon("broom"), "Clear all", self.clear_ink)
         self.redo_button = button("edit-redo-symbolic", "Redo (Ctrl+Shift+Z or Ctrl+Y)", self.redo)
         history.add(self.undo_button)
         history.add(self.clear_button)
@@ -350,20 +378,34 @@ class LessonWindow(Gtk.ApplicationWindow):
         self.zoom_label.set_width_chars(7)
         self.zoom_label.set_max_width_chars(7)
         self.zoom_label.set_alignment(0.5)
-        self.zoom_label.set_tooltip_text("Type a zoom percentage and press Enter")
+        self.zoom_label.set_tooltip_text("Zoom")
         self.zoom_label.get_accessible().set_name("Zoom percentage")
         self.zoom_label.connect("button-press-event", self.click_zoom)
         self.zoom_label.connect("activate", self.apply_typed_zoom)
-        self.fit_button = button("zoom-fit-best-symbolic", "Reset to the default page view at 100% (Ctrl+0)", self.board.fit)
+        self.fit_button = button("zoom-fit-best-symbolic", "Reset View", self.board.fit)
         for widget in (self.fit_button, self.zoom_in_button, self.zoom_label, self.zoom_out_button):
             self.footer.pack_end(widget, False, False, 0)
 
     def add_selection_controls(self):
         strip = style(Gtk.Box(spacing=2), "shape-appearance")
+        style(strip, "floating")
+        self.mover = SelectionMover(self)
+        strip.add(self.mover.grip)
         controls = Gtk.Box(spacing=2)
         self.shape_colors = []
         for part in ("outline", "fill"):
-            control = button(local_icon(part), f"Shape {part} color", lambda part=part: self.choose_shape_color(part))
+            def sample(part=part):
+                shape = self.board.selected_shape
+                if shape:
+                    if part == "fill":
+                        return Gdk.RGBA(*(shape.fill or (0, 0, 0, 0)))
+                    return Gdk.RGBA(*shape.rgb, shape.opacity)
+            control = Gtk.Button()
+            control.add(swatch_chip(sample, outline=part == "outline"))
+            title = f"Shape {part} color"
+            control.set_tooltip_text(title)
+            control.get_accessible().set_name(title)
+            control.connect("clicked", lambda _, part=part: self.choose_shape_color(part))
             controls.add(control)
             self.shape_colors.append(control)
         self.stroke_color = self.stroke_color_button(selected=True)
@@ -376,10 +418,12 @@ class LessonWindow(Gtk.ApplicationWindow):
         width.get_accessible().set_name("Outline width and style")
         popup = Gtk.Popover.new(width)
         spin = Gtk.SpinButton.new_with_range(1, MAX_PEN_WIDTH, 1)
+        spin.set_tooltip_text("Stroke width")
         spin.get_accessible().set_name("Stroke width in pixels")
         options = Gtk.Box(orientation=VERTICAL, spacing=6, margin=6)
         options.add(spin)
         pattern = Gtk.ComboBoxText()
+        pattern.set_tooltip_text("Outline style")
         pattern.get_accessible().set_name("Outline style")
         pattern.append("solid", "Solid")
         pattern.append("dotted", "Dashed")
@@ -407,6 +451,8 @@ class LessonWindow(Gtk.ApplicationWindow):
         handler = spin.connect("value-changed", change_width)
         width.connect("toggled", open_width)
         controls.add(width)
+        self.pen_arrow = button(local_icon("line-end"), "Add arrowhead", self.toggle_pen_arrow)
+        controls.add(self.pen_arrow)
         controls.show_all()
         controls.set_no_show_all(True)
         self.shape_appearance = controls
@@ -415,12 +461,21 @@ class LessonWindow(Gtk.ApplicationWindow):
         self.line_choices.set_no_show_all(True)
         strip.add(self.line_choices)
         self.code_controls = None
+        self.group_button = button(local_icon("group"), "Group", self.board.group_selection)
+        self.ungroup_button = button(local_icon("ungroup"), "Ungroup", self.board.ungroup_selection)
+        self.flip_buttons = (
+            button(local_icon("flip-horizontal"), "Flip horizontally", lambda: self.board.flip_selection(True)),
+            button(local_icon("flip-vertical"), "Flip vertically", lambda: self.board.flip_selection(False)),
+        )
+        for control in (self.group_button, self.ungroup_button, *self.flip_buttons):
+            control.get_accessible().set_name(control.get_tooltip_text())
+            control.set_no_show_all(True)
+            strip.add(control)
         self.code_pin = self.pins.button()
         self.code_pin.set_no_show_all(True)
         strip.add(self.code_pin)
         more = Gtk.MenuButton()
         more.set_image(Gtk.Image.new_from_icon_name("view-more-horizontal-symbolic", Gtk.IconSize.MENU))
-        more.set_size_request(30, 30)
         more.set_tooltip_text("More actions")
         more.get_accessible().set_name("More actions")
         popup = Gtk.Popover.new(more)
@@ -442,16 +497,28 @@ class LessonWindow(Gtk.ApplicationWindow):
 
         for label, action in (("Edit text", edit_text), ("Edit code", lambda: self.edit_code(self.selected_code())),
                               ("Open calculator", lambda: self.calculator.open(self.board.selected_image)),
+                              ("Group", self.board.group_selection),
+                              ("Ungroup", self.board.ungroup_selection),
                               ("Pin snapshot", self.pins.pin),
                               ("Copy", lambda: self.insertion.copy_selection()),
                               ("Duplicate", self.duplicate_selection),
                               ("Delete", self.board.delete_selection)):
             entry = Gtk.Button(label=label)
+            entry.set_tooltip_text(label)
+            if label == "Delete":
+                entry.set_image(Gtk.Image.new_from_icon_name("user-trash-symbolic", Gtk.IconSize.BUTTON))
+                entry.set_always_show_image(True)
             entry.set_size_request(-1, 44)
             entry.connect("clicked", run, action)
             options.add(entry)
             if label == "Edit text":
                 self.edit_text_action = entry
+            elif label == "Copy":
+                self.copy_action = entry
+            elif label == "Group":
+                self.group_action = entry
+            elif label == "Ungroup":
+                self.ungroup_action = entry
             elif label == "Pin snapshot":
                 self.pin_action = entry
             elif label == "Edit code":
@@ -459,6 +526,7 @@ class LessonWindow(Gtk.ApplicationWindow):
             elif label == "Open calculator":
                 self.open_calculator_action = entry
         layers = Gtk.MenuButton(label="Layers")
+        layers.set_tooltip_text("Layers")
         layers.set_image(Gtk.Image.new_from_icon_name("go-next-symbolic", Gtk.IconSize.MENU))
         layers.set_image_position(Gtk.PositionType.RIGHT)
         layers.set_always_show_image(True)
@@ -475,6 +543,7 @@ class LessonWindow(Gtk.ApplicationWindow):
         for action, title in (("front", "Bring to front"), ("forward", "Move forward"),
                               ("backward", "Move backward"), ("back", "Send to back")):
             entry = Gtk.Button(label=title)
+            entry.set_tooltip_text(title)
             entry.set_size_request(-1, 44)
             entry.connect("clicked", move_layer, action)
             layer_options.add(entry)
@@ -495,15 +564,24 @@ class LessonWindow(Gtk.ApplicationWindow):
         self.edit_text_action.set_no_show_all(True)
         self.open_calculator_action.set_no_show_all(True)
         self.edit_code_action.set_no_show_all(True)
+        self.group_action.set_no_show_all(True)
+        self.ungroup_action.set_no_show_all(True)
         self.pin_action.set_no_show_all(True)
         more.set_popover(popup)
         strip.add(more)
         self.selection_more = more
         self.selection_strip = strip
+        self.selection_side = None
         strip.show_all()
         strip.set_no_show_all(True)
         strip.hide()
-        self.overlay.add_overlay(strip)
+        # GTK looks for the hovered widget through its event window. Without
+        # a host it can find the board underneath this windowless strip.
+        self.selection_host = Gtk.EventBox()
+        self.selection_host.set_no_show_all(True)
+        self.selection_host.add(strip)
+        self.overlay.add_overlay(self.selection_host)
+        strip.bind_property("visible", self.selection_host, "visible", GObject.BindingFlags.SYNC_CREATE)
         self.overlay.connect("get-child-position", self.position_selection_controls)
         self.board.on_selection = self.update_selection_controls
         self.board.connect("button-press-event", self.selection_context_press)
@@ -522,7 +600,7 @@ class LessonWindow(Gtk.ApplicationWindow):
     def selected_code(self):
         objects = self.board.selected_objects
         item = next(iter(objects)) if len(objects) == 1 else None
-        return item if isinstance(item, CodeItem) else None
+        return item if isinstance(item, CodeItem) and not item.group_clip else None
 
     def new_code(self, x, y, width):
         geometry = self.board._geometry()
@@ -552,6 +630,11 @@ class LessonWindow(Gtk.ApplicationWindow):
                 updated = replace(updated, width=widths.fit(updated))
             self.board._commit_pointer(ItemChange(item, updated), (updated,))
 
+    def toggle_pen_arrow(self):
+        item = self.board.selected_stroke()
+        if isinstance(item, Stroke):
+            self.board._replace_stroke(item, replace(item, end_arrow=not item.end_arrow))
+
     def update_selection_controls(self):
         if self.calculator:
             self.calculator.sync_playback()
@@ -560,32 +643,64 @@ class LessonWindow(Gtk.ApplicationWindow):
         editor_active = self.code_editor and self.code_editor.active
         board.editing_code = self.code_editor.original if editor_active else None
         visible = bool((editor_active or board.selected_objects) and not board.editing_text and
-                       not board.crop and not (drag and drag.moving))
+                       not board.crop and not (drag and drag.moving and not self.mover.active))
         if not visible:
             self.selection_more.set_active(False)
         code = self.code_editor.draft if editor_active else self.selected_code()
-        self.code_pin.set_visible(code is not None)
+        self.tables.sync()
+        self.mover.grip.set_tooltip_text("Move table"
+                                         if self.tables.selected() else "Move selection")
+        table = self.tables.selected()
+        grouped = board.is_grouped_selection()
+        can_group = len(board.selected_objects) > 1 and not grouped
+        self.group_button.set_visible(can_group)
+        self.group_action.set_visible(can_group)
+        self.ungroup_button.set_visible(grouped)
+        self.ungroup_action.set_visible(grouped)
+        can_flip = board.can_flip_selection()
+        for control in self.flip_buttons:
+            control.set_visible(can_flip)
+        can_pin = table is not None or isinstance(board.selected_image, WebItem) or self.pins.can_pin_selection()
+        self.code_pin.set_visible(can_pin or code is not None)
         if code and self.code_controls is None:
             self.code_controls = CodeControls(self)
             self.selection_strip.pack_start(self.code_controls, False, False, 0)
-            self.selection_strip.reorder_child(self.code_controls, 0)
+            self.selection_strip.reorder_child(self.code_controls, 1)
         if self.code_controls:
             self.code_controls.sync(code)
         web = board.selected_image
-        self.pin_action.set_visible(isinstance(web, WebItem) or (code is not None and not editor_active))
+        self.pin_action.set_visible(can_pin or (code is not None and not editor_active))
         self.open_calculator_action.set_visible(isinstance(web, WebItem))
         if isinstance(web, WebItem):
-            self.open_calculator_action.set_label("Open calculator" if isinstance(web, CalculatorItem) else "Open browser")
+            label = "Open calculator" if isinstance(web, CalculatorItem) else "Open browser"
+            self.open_calculator_action.set_label(label)
+            self.open_calculator_action.set_tooltip_text(label)
         self.edit_code_action.set_visible(code is not None and not editor_active)
         line = board._selection.single_line()
-        self.stroke_color.set_visible(board.selected_stroke() is not None)
+        stroke = board.selected_stroke()
+        self.stroke_color.set_visible(stroke is not None)
+        can_arrow = isinstance(stroke, Stroke) and stroke.arrowhead(1) is not None
+        self.pen_arrow.set_visible(can_arrow)
+        if can_arrow:
+            label = "Remove arrowhead" if stroke.end_arrow else "Add arrowhead"
+            self.pen_arrow.set_tooltip_text(label)
+            self.pen_arrow.get_accessible().set_name(label)
+            ctx = self.pen_arrow.get_style_context()
+            if stroke.end_arrow:
+                ctx.add_class("selected-tool")
+            else:
+                ctx.remove_class("selected-tool")
         self.stroke_color.queue_draw()
         self.line_choices.set_visible(line is not None)
         if line:
             self.highlight_line_style(self.line_choices, line.style)
-        shape_selected = board.selected_shape is not None
+        shape = board.selected_shape
+        shape_selected = shape is not None
+        outline, fill = self.shape_colors
+        outline.set_visible(shape_selected)
+        fill.set_visible(shape_selected and shape.kind not in AXES)
         for control in self.shape_colors:
-            control.set_visible(shape_selected)
+            control.queue_draw()
         width_title = "Outline width and style" if shape_selected else "Stroke width"
         self.width_button.set_tooltip_text(width_title)
         self.width_button.get_accessible().set_name(width_title)
@@ -596,7 +711,7 @@ class LessonWindow(Gtk.ApplicationWindow):
             self.overlay.queue_allocate()
 
     def position_selection_controls(self, overlay, child, allocation):
-        if child != self.selection_strip:
+        if child not in (self.selection_host, self.selection_strip):
             return False
         if self.code_editor and self.code_editor.active and self.code_editor.rect:
             x, y, w, h = self.code_editor.rect
@@ -605,36 +720,45 @@ class LessonWindow(Gtk.ApplicationWindow):
         else:
             return False
         vw, vh = self.board._size()
-        code = self.code_pin.get_visible()
+        side = toolbar_side(w, (vw, vh))
+        if side != self.selection_side:
+            self.selection_side = side
+            size_buttons(side, self.mover.grip, self.selection_more, self.code_pin,
+                         self.group_button, self.ungroup_button, *self.flip_buttons,
+                         *self.shape_appearance, *self.line_choices, *self.tables.controls)
+        code = self.code_controls and self.code_controls.get_visible()
         if code:
             available = min(w, vw-8)
-            reserved = self.code_pin.get_preferred_width()[1] + self.selection_more.get_preferred_width()[1] + 10
-            self.code_controls.adapt(available-reserved, vw < 840 or vh < 640 or w < 300)
+            reserved = sum(w.get_preferred_width()[1] for w in
+                           (self.mover.grip, self.code_pin, self.selection_more, self.group_button,
+                            self.ungroup_button, *self.flip_buttons) if w.get_visible()) + 12
+            self.code_controls.adapt(available-reserved, side)
         _, size = child.get_preferred_size()
         width, height = size.width, size.height
         allocation.width, allocation.height = width, height
         if x + w < 0 or x > vw or y + h < 0 or y > vh:
             allocation.x, allocation.y = -width - 1, -height - 1
             return True
-        shape = self.board.selected_shape
-        rotate_y = shape.handles(self.board._geometry())["rotate"][1] if shape else y
-        gap = 18
-        left = x + (w - width) / 2 if shape else x + w - width
-        bottom, top_edge = max(y + h, rotate_y), min(y, rotate_y)
-        if self.board.selected_text and self.text_overlay:
-            frame = self.text_overlay.positions.get(self.text_overlay.frame)
-            if frame:
-                top_edge = min(top_edge, frame[1])
-                bottom = max(bottom, frame[1] + frame[3])
-        top = bottom + gap
-        if code and top_edge >= height + gap + 4:
-            left = x
-            top = top_edge - gap - height
-        if top + height > vh - 4:
+        if self.mover.active and self.mover.offset:
+            # Stay on the grabbed side until release, even at an edge.
+            left, top = x + self.mover.offset[0], y + self.mover.offset[1]
+        else:
+            shape = self.board.selected_shape
+            rotate_y = shape.handles(self.board._geometry())["rotate"][1] if shape else y
+            gap = 12 if self.tables.controls.get_visible() else 18
+            left = x if code else x + (w - width) / 2
+            bottom, top_edge = max(y + h, rotate_y), min(y, rotate_y)
+            if self.board.selected_text and self.text_overlay:
+                frame = self.text_overlay.positions.get(self.text_overlay.frame)
+                if frame:
+                    top_edge = min(top_edge, frame[1])
+                    bottom = max(bottom, frame[1] + frame[3])
             top = top_edge - gap - height
             if top < 4:
-                top = y + (h - height) / 2
-                left = x + w + gap if x + w + gap + width <= vw else x - gap - width
+                top = bottom + gap
+                if top + height > vh - 4:
+                    top = y + (h - height) / 2
+                    left = x + w + gap if x + w + gap + width <= vw else x - gap - width
         allocation.x = round(max(4, min(left, vw - width - 4)))
         allocation.y = round(max(4, min(top, vh - height - 4)))
         return True
@@ -647,13 +771,24 @@ class LessonWindow(Gtk.ApplicationWindow):
             initial = Gdk.RGBA(*(shape.fill or (*shape.rgb, 1)))
         else:
             initial = Gdk.RGBA(*shape.rgb, shape.opacity)
+
         def apply(color):
-            rgb = (color.red, color.green, color.blue)
+            if shape is not self.board.selected_shape:
+                return
             if part == "fill":
-                self.board.style_shape(shape, fill=(*rgb, color.alpha))
+                self.board.style_shape(shape, fill=tuple(color) if color else None)
+                self.remember_option(shape.kind + "_fill", color_hex(color) if color else "")
             else:
-                self.board.style_shape(shape, rgb=rgb, opacity=color.alpha)
+                self.board.style_shape(shape, rgb=(color.red, color.green, color.blue), opacity=color.alpha)
+                self.remember_option(shape.kind + "_outline", color_hex(color))
+
         self.color_dialog = choose_color(self, initial, apply)
+        if part == "fill":
+            reset = Gtk.Button(label="No fill", height_request=36)
+            reset.set_tooltip_text("Clear fill")
+            reset.connect("clicked", lambda *_: apply(None))
+            self.color_dialog.add_action_widget(reset, Gtk.ResponseType.CANCEL)
+            reset.show()
         self.color_dialog.set_title(f"Shape {part} color")
         self.color_dialog.connect("destroy", self.color_dialog_closed)
 
@@ -663,15 +798,56 @@ class LessonWindow(Gtk.ApplicationWindow):
         menu.set_tooltip_text("Board actions")
         menu.get_accessible().set_name("Board actions")
         popup = Gtk.Popover.new(menu)
-        shortcuts = Gtk.Button(label="Keyboard shortcuts…", margin=6)
-        def open_shortcuts(*_):
-            menu.set_active(False)
-            self.show_shortcuts()
-        shortcuts.connect("clicked", open_shortcuts)
-        popup.add(shortcuts)
-        shortcuts.show()
+        box = Gtk.Box(orientation=VERTICAL, margin=3)
+        popup.add(box)
+        def check_updates(control):
+            from updatedialog import UpdateDialog
+            UpdateDialog(self, control)
+
+        def entry(title, action):
+            row = Gtk.Button(label=title)
+            row.set_tooltip_text(title)
+            row.set_relief(Gtk.ReliefStyle.NONE)
+            row.get_child().set_xalign(0)
+            row.connect("clicked", lambda *_: menu.set_active(False))
+            row.connect("clicked", action)
+            box.add(row)
+            return row
+
+        self.shortcuts_button = entry("Keyboard Shortcuts", lambda *_: self.show_shortcuts())
+        self.update_button = entry("Check for Updates", check_updates)
+        self.about_button = entry("About", self.show_about)
+        box.show_all()
         menu.set_popover(popup)
         return menu
+
+    def show_about(self, *_):
+        import updates
+        from webbar import open_in_browser
+
+        # Keep the desktop's title bar. Some window managers draw it even
+        # when GTK supplies a second header with its own close icon.
+        dialog = Gtk.AboutDialog(transient_for=self, modal=True, destroy_with_parent=True,
+                                 use_header_bar=False)
+        dialog.set_icon(self.get_icon())
+        # GTK omits its footer button on desktops that prefer header bars.
+        if dialog.get_widget_for_response(Gtk.ResponseType.DELETE_EVENT) is None:
+            dialog_button(dialog, "Close", Gtk.ResponseType.CLOSE)
+        dialog.set_program_name("Lessonboard")
+        dialog.set_version(updates.VERSION)
+        dialog.set_logo(GdkPixbuf.Pixbuf.new_from_file_at_scale(str(ICON), 72, 72, True))
+        dialog.set_website(updates.RELEASES)
+        dialog.set_website_label("GitHub Releases")
+        dialog.set_license_type(Gtk.License.GPL_3_0_ONLY)
+
+        def open_link(_, url):
+            open_in_browser(self, url)
+            return True
+
+        dialog.connect("activate-link", open_link)
+        dialog.connect("key-press-event", cancel_on_escape)
+        dialog.connect("response", lambda *_: dialog.destroy())
+        dialog.show()
 
     def show_shortcuts(self):
         if self.shortcut_editor:
@@ -686,11 +862,17 @@ class LessonWindow(Gtk.ApplicationWindow):
         return f"{title} ({keys})" if keys else title
 
     def refresh_shortcut_hints(self):
+        # Keep hover labels to the name and current shortcut. Show variants inside menus.
         self.files.hints()
         for action, widget in (
                 ("calculator", self.calculator_button), ("browser", self.browser_button), ("code", self.code_button),
                 ("clear", self.clear_button), ("new_page", self.insert_page_button),
-                ("import", self.add_files_button), ("previous", self.prev_button),
+                ("import", self.add_files_button), ("import_here", self.import_here_button),
+                ("table", self.insert_table_button), ("previews", self.pages_button),
+                ("help", self.shortcuts_button), ("snapshot", self.code_pin),
+                ("group", self.group_button), ("ungroup", self.ungroup_button),
+                ("flip_horizontal", self.flip_buttons[0]), ("flip_vertical", self.flip_buttons[1]),
+                ("previous", self.prev_button),
                 ("next", self.next_button), ("undo", self.undo_button), ("redo", self.redo_button),
                 ("zoom_in", self.zoom_in_button), ("zoom_out", self.zoom_out_button),
                 ("fit", self.fit_button), ("fullscreen", self.present_button),
@@ -699,6 +881,23 @@ class LessonWindow(Gtk.ApplicationWindow):
                 ("bold", self.text_controls.bold_button), ("italic", self.text_controls.italic_button),
                 ("underline", self.text_controls.underline_button)):
             widget.set_tooltip_text(self.shortcut_hint(action, COMMANDS[action][0]))
+        def hint(action):
+            return self.shortcut_hint(action, COMMANDS[action][0])
+        for action, entry in (("copy", self.copy_action), ("group", self.group_action),
+                              ("ungroup", self.ungroup_action), ("snapshot", self.pin_action)):
+            entry.set_tooltip_text(self.shortcut_hint(action, entry.get_label()))
+        if hasattr(self.calculator, "pin_button"):
+            self.calculator.pin_button.set_tooltip_text(hint("snapshot"))
+        self.timer_button.set_tooltip_text(hint("timer"))
+        for kind, choice in self.shape_choices.items():
+            choice.set_tooltip_text(self.shortcut_hint(kind, SHAPES[kind]))
+        for action, choice in zip(("line", "arrow", "double_arrow"), self.line_presets):
+            choice.set_tooltip_text(hint(action))
+        for row in self.page_sidebar.rows.values():
+            if row.actions:
+                row.refresh_shortcuts()
+        self.theme_button.set_tooltip_text(self.shortcut_hint("theme", self.theme_button.get_accessible().get_name()))
+        self.board.trash.label = self.clear_button.get_tooltip_text()
         self.refresh_palette()
 
     def zoom_text(self):
@@ -739,12 +938,49 @@ class LessonWindow(Gtk.ApplicationWindow):
         elif was_editing and not self.commit_zoom():
             self.zoom_label.set_text(self.zoom_text())
 
+    def visible_page_bounds(self):
+        """Visible page without any overlapping presentation controls."""
+        w, h = self.board._size()
+        if self.board._page is None:
+            return 0, 0, w, h
+        x, y, pw, ph = self.board._geometry()
+        l, t, r, b = max(0, x), max(0, y), min(w, x+pw), min(h, y+ph)
+        if self.presenting:
+            if self.header.get_visible():
+                t = max(t, self.header.get_allocated_height())
+            if self.footer.get_visible():
+                b = min(b, h-self.footer.get_allocated_height())
+            if self.tools.get_visible():
+                side = self.prefs.toolbar
+                if side == "left":
+                    l = max(l, self.tools.get_allocated_width())
+                elif side == "right":
+                    r = min(r, w-self.tools.get_allocated_width())
+                else:
+                    t = max(t, self.header.get_allocated_height()+self.tools.get_allocated_height())
+        return l, t, max(1, r-l), max(1, b-t)
+
+    def window_configured(self, widget, event):
+        # On Wayland a popover can send its own configure events through
+        # this window. Its dimensions must never switch the whole UI to compact.
+        if event.window == self.get_window():
+            self.size_scroll_cue(widget, event)
+            self.adapt_bars(widget, event)
+        return False
+
+    def size_scroll_cue(self, widget, event):
+        # Set the request before allocation so it follows this resize, not the next.
+        cue_width = max(6, round(14 * min(1, event.width/1000, event.height/680)))
+        if self.board.scroll_cue.get_size_request()[0] != cue_width:
+            self.board.scroll_cue.set_size_request(cue_width, -1)
+        return False
+
     def adapt_bars(self, widget, allocation):
         # GTK reports logical pixels and scales them for the current monitor.
         # Respond to the actual window too, including tiled and fullscreen sizes.
         compact = allocation.width < 840 or allocation.height < 640
-        show_brand = allocation.width >= 430
-        state = compact, show_brand
+        show_separator = allocation.width >= 430
+        state = compact, show_separator
         if state == self.layout_state:
             return
         self.layout_state = state
@@ -753,10 +989,11 @@ class LessonWindow(Gtk.ApplicationWindow):
             context.add_class("compact")
         else:
             context.remove_class("compact")
+        self.tools.set_spacing(1 if compact else 2)
         self.header.set_spacing(3 if compact else 6)
         self.footer.set_spacing(1 if compact else 3)
-        self.brand.set_visible(show_brand)
-        self.header_separator.set_visible(show_brand)
+        self.brand.set_pixel_size(22 if compact else 26)
+        self.header_separator.set_visible(show_separator)
 
     def tool_settings(self, eraser):
         if eraser:
@@ -767,7 +1004,7 @@ class LessonWindow(Gtk.ApplicationWindow):
             image = Gtk.Image.new_from_icon_name("document-edit-symbolic", Gtk.IconSize.BUTTON)
         menu = Gtk.MenuButton()
         menu.add(image)
-        menu.set_tooltip_text(f"{title} settings ({key})")
+        menu.set_tooltip_text(f"{title} ({key})")
         menu.get_accessible().set_name(f"{title} settings")
         popup, controls = self.settings_popup(menu)
 
@@ -776,10 +1013,13 @@ class LessonWindow(Gtk.ApplicationWindow):
             self.eraser_mode.append("brush", "Brush")
             self.eraser_mode.append("stroke", "Stroke")
             self.eraser_mode.set_active_id(self.prefs.eraser_mode)
+            self.eraser_mode.set_tooltip_text("Eraser mode")
             self.eraser_mode.get_accessible().set_name("Eraser mode")
             self.eraser_mode.connect("changed", self.change_eraser_mode)
-            controls.attach(Gtk.Label(label="Mode", xalign=0), 0, 2, 1, 1)
-            controls.attach(self.eraser_mode, 1, 2, 1, 1)
+            mode_row = Gtk.Box(spacing=6)
+            mode_row.add(Gtk.Label(label="Mode"))
+            mode_row.pack_start(self.eraser_mode, False, False, 0)
+            controls.attach(mode_row, 0, 2, 2, 1)
             self.eraser_size = self.pen_slider("Eraser size", 1, 64, self.prefs.eraser_width, " px")
             self.eraser_size.connect("value-changed", self.change_eraser_width)
             controls.attach(Gtk.Label(label="Eraser size", xalign=0), 0, 0, 2, 1)
@@ -824,28 +1064,19 @@ class LessonWindow(Gtk.ApplicationWindow):
             self.board._commit_pointer(ItemChange(item, updated), (updated,))
         self.set_line_style(value)
 
-    def line_ink(self):
-        if self.prefs.line_color:
-            return rgba(self.prefs.line_color)
-        color = rgba(self.prefs.ink)
-        color.alpha = 1 - self.prefs.transparency / 100
-        return color
-
     def stroke_color_button(self, *, selected):
         control = Gtk.Button()
-        control.set_tooltip_text("Stroke color")
-        control.get_accessible().set_name("Stroke color")
-        chip = Gtk.DrawingArea()
-        chip.set_size_request(18, 18)
-        control.set_image(chip)
+        title = "Color"
+        control.set_tooltip_text(title)
+        control.get_accessible().set_name(title)
+        def sample():
+            item = self.board.selected_stroke() if selected else None
+            return Gdk.RGBA(*item.rgb, item.opacity) if item else rgba(self.prefs.line_color)
+
+        control.set_image(swatch_chip(sample, outline=True))
         control.set_always_show_image(True)
         if not selected:
-            control.set_label("Stroke color")
-
-        def draw(widget, cr):
-            item = self.board.selected_stroke() if selected else None
-            color = Gdk.RGBA(*item.rgb, item.opacity) if item else self.line_ink()
-            draw_swatch(widget, cr, color)
+            control.set_label(title)
 
         def choose(*_):
             item = self.board.selected_stroke() if selected else None
@@ -853,7 +1084,7 @@ class LessonWindow(Gtk.ApplicationWindow):
                 return
             if not selected:
                 self.line_button.set_active(False)
-            initial = Gdk.RGBA(*item.rgb, item.opacity) if item else self.line_ink()
+            initial = sample()
 
             def apply(color):
                 if selected:
@@ -862,24 +1093,22 @@ class LessonWindow(Gtk.ApplicationWindow):
                     self.set_line_color(color_hex(color))
 
             self.color_dialog = choose_color(self, initial, apply)
-            self.color_dialog.set_title("Stroke color")
+            self.color_dialog.set_title(title)
             self.color_dialog.connect("destroy", self.color_dialog_closed)
 
-        chip.connect("draw", draw)
         control.connect("clicked", choose)
         return control
 
     def set_line_color(self, value):
         self.remember_option("line_color", value)
-        self.use_pen_color.set_sensitive(bool(value))
         self.line_color.queue_draw()
         self.update_ink()
 
     def line_settings(self):
         menu = Gtk.MenuButton()
         menu.add(local_icon("line-tool"))
-        menu.set_tooltip_text("Line & Arrow")
-        menu.get_accessible().set_name("Line & Arrow")
+        menu.set_tooltip_text("Line")
+        menu.get_accessible().set_name("Line")
         popup, grid = self.settings_popup(menu)
         def choose(value):
             self.set_line_style(value)
@@ -890,10 +1119,6 @@ class LessonWindow(Gtk.ApplicationWindow):
         grid.add(self.line_presets)
         self.line_color = self.stroke_color_button(selected=False)
         grid.attach(self.line_color, 0, 1, 1, 1)
-        self.use_pen_color = Gtk.Button(label="Use pen color")
-        self.use_pen_color.set_sensitive(bool(self.prefs.line_color))
-        self.use_pen_color.connect("clicked", lambda *_: self.set_line_color(""))
-        grid.attach(self.use_pen_color, 0, 2, 1, 1)
         grid.show_all()
         menu.set_popover(popup)
         menu.connect("toggled", lambda control: self.select_tool("line") if control.get_active() else None)
@@ -902,28 +1127,32 @@ class LessonWindow(Gtk.ApplicationWindow):
     def shape_settings(self):
         menu = Gtk.MenuButton()
         menu.add(local_icon("shapes"))
-        menu.set_tooltip_text("Shapes (S)")
-        menu.get_accessible().set_name("Shapes")
+        menu.set_tooltip_text("Shape")
+        menu.get_accessible().set_name("Shape")
         popup, grid = self.settings_popup(menu)
+        grid.set_column_spacing(4)
+        grid.set_row_spacing(4)
         self.shape_choices = {}
+        columns = 3
         for index, (kind, label) in enumerate(SHAPES.items()):
-            choice = Gtk.Button(label=label.replace(" triangle", "\ntriangle"))
-            choice.set_image(local_icon(kind))
-            choice.set_image_position(Gtk.PositionType.TOP)
-            choice.set_always_show_image(True)
-            choice.set_size_request(92, 64)
+            choice = Gtk.Button()
+            icon = local_icon(kind)
+            icon.set_pixel_size(26)
+            choice.add(icon)
+            choice.set_size_request(48, 44)
             choice.get_accessible().set_name(label)
             choice.connect("clicked", self.choose_shape, kind)
-            grid.attach(choice, index % 2, index // 2, 1, 1)
+            grid.attach(choice, index % columns, index // columns, 1, 1)
             self.shape_choices[kind] = choice
         snap = Gtk.CheckButton(label="Snap rotation to 15°")
+        snap.set_tooltip_text(snap.get_label())
         self.board.snap_rotation = self.prefs.snap_rotation
         snap.set_active(self.board.snap_rotation)
         def toggle_snap(control):
             self.board.snap_rotation = control.get_active()
             self.remember_option("snap_rotation", self.board.snap_rotation)
         snap.connect("toggled", toggle_snap)
-        grid.attach(snap, 0, (len(SHAPES) + 1) // 2, 2, 1)
+        grid.attach(snap, 0, (len(SHAPES) + columns - 1) // columns, columns, 1)
         grid.show_all()
         menu.set_popover(popup)
         menu.connect("toggled", lambda control: self.select_tool("shape") if control.get_active() else None)
@@ -939,8 +1168,6 @@ class LessonWindow(Gtk.ApplicationWindow):
     def settings_popup(self, menu):
         popup = Gtk.Popover.new(menu)
         popup.set_modal(False)
-        direction = {"left": Gtk.ArrowType.RIGHT, "right": Gtk.ArrowType.LEFT, "top": Gtk.ArrowType.DOWN}
-        menu.set_direction(direction[self.prefs.toolbar])
         controls = Gtk.Grid(column_spacing=12, row_spacing=6, margin=10)
         popup.add(controls)
         return popup, controls
@@ -948,8 +1175,8 @@ class LessonWindow(Gtk.ApplicationWindow):
     def page_settings(self):
         menu = Gtk.MenuButton()
         menu.add(Gtk.Image.new_from_icon_name("document-new-symbolic", Gtk.IconSize.BUTTON))
-        menu.set_tooltip_text("Add a page or insert on the current page")
-        menu.get_accessible().set_name("Add page or insert content")
+        menu.set_tooltip_text("Add")
+        menu.get_accessible().set_name("Add")
         popup, controls = self.settings_popup(menu)
         self.page_background = rgba(self.prefs.page_background)
         self.custom_page_background = Gdk.RGBA()
@@ -958,8 +1185,8 @@ class LessonWindow(Gtk.ApplicationWindow):
         choices = Gtk.Box(spacing=2)
         self.page_color_buttons = fixed_color_buttons(self.set_page_background)
         self.background_button = Gtk.Button()
-        self.background_button.set_tooltip_text("Choose a custom page color")
-        self.background_button.get_accessible().set_name("Choose a custom page color")
+        self.background_button.set_tooltip_text("BG color")
+        self.background_button.get_accessible().set_name("BG color")
         self.custom_color_icon = Gtk.Stack()
         palette = Gtk.Image.new_from_icon_name("applications-graphics-symbolic", Gtk.IconSize.BUTTON)
         self.custom_color_icon.add_named(palette, "palette")
@@ -981,6 +1208,7 @@ class LessonWindow(Gtk.ApplicationWindow):
         graph.set_image(Gtk.Image.new_from_icon_name("view-grid-symbolic", Gtk.IconSize.MENU))
         graph.set_always_show_image(True)
         for choice, pattern in ((plain, "plain"), (graph, "graph")):
+            choice.set_tooltip_text(choice.get_label())
             choice.set_mode(False)
             choice.set_active(self.prefs.page_pattern == pattern)
             choice.connect("toggled", self.choose_page_pattern, pattern)
@@ -995,26 +1223,22 @@ class LessonWindow(Gtk.ApplicationWindow):
             action.get_child().set_halign(Gtk.Align.START)
             return action
 
-        self.insert_page_button = menu_action("Add page", "list-add-symbolic")
-        self.insert_page_button.set_tooltip_text("Insert and open a blank page after this one (Ctrl+M)")
+        self.insert_page_button = menu_action(COMMANDS["new_page"][0], "list-add-symbolic")
         self.insert_page_button.connect("clicked", lambda *_: self.add_blank_page())
         controls.attach(Gtk.Label(label="Background", xalign=0), 0, 0, 1, 1)
         controls.attach(patterns, 1, 0, 1, 1)
-        controls.attach(Gtk.Label(label="Color", xalign=0), 0, 1, 1, 1)
+        controls.attach(Gtk.Label(label="BG color", xalign=0), 0, 1, 1, 1)
         controls.attach(choices, 1, 1, 1, 1)
         controls.attach(self.insert_page_button, 0, 2, 2, 1)
         controls.attach(Gtk.Separator(), 0, 3, 2, 1)
-        add_files = menu_action("Add as separate pages…", "edit-copy-symbolic")
-        self.add_files_button = add_files
-        add_files.set_tooltip_text("Add PDFs or images as separate pages (Ctrl+O)")
+        add_files = self.add_files_button = menu_action(COMMANDS["import"][0], "edit-copy-symbolic")
         add_files.connect("clicked", lambda *_: self.choose_files())
         controls.attach(add_files, 0, 4, 2, 1)
-        action = menu_action("Place on this page…", "insert-image-symbolic")
+        action = self.import_here_button = menu_action(COMMANDS["import_here"][0], "insert-image-symbolic")
         action.connect("clicked", lambda *_: self.choose_files(insert=True))
         controls.attach(action, 0, 5, 2, 1)
         controls.show_all()
         menu.set_popover(popup)
-        menu.connect("toggled", self.page_menu_toggled)
         return menu
 
     def choose_page_pattern(self, choice, pattern):
@@ -1022,10 +1246,12 @@ class LessonWindow(Gtk.ApplicationWindow):
             self.prefs.page_pattern = pattern
             self.queue_preference_save()
 
-    def page_menu_toggled(self, menu):
+    def exclusive_tool_menu(self, menu):
         if menu.get_active():
-            self.pen_button.set_active(False)
-            self.eraser_button.set_active(False)
+            for other in self.tool_menus:
+                if other is not menu and other.get_popover():
+                    other.set_active(False)
+                    other.get_popover().hide()
 
     def choose_page_background(self, *_):
         initial = self.custom_page_background if self.prefs.custom_page_background else self.page_background
@@ -1075,7 +1301,7 @@ class LessonWindow(Gtk.ApplicationWindow):
 
     def close_tool_menus(self):
         self.fullscreen_bars.resume_auto_hide()
-        for menu in (self.pen_button, self.eraser_button, self.line_button, self.shape_button, self.add_page_button):
+        for menu in self.tool_menus:
             menu.set_active(False)
             # GtkMenuButton animates dismissal. Clear the page before the first ink sample.
             menu.get_popover().hide()
@@ -1089,6 +1315,8 @@ class LessonWindow(Gtk.ApplicationWindow):
         return self.tool == "eraser"
 
     def finish_editors(self, deselect=False):
+        self.mover.cancel()
+        self.tables.finish()
         if self.calculator:
             self.calculator.finish()
         if self.code_editor and self.code_editor.active:
@@ -1102,6 +1330,7 @@ class LessonWindow(Gtk.ApplicationWindow):
         if self.text_overlay and tool != self.tool:
             self.finish_editors(deselect=True)
         self.add_page_button.set_active(False)
+        self.insert_table_button.set_active(False)
         self.tool = tool
         self.update_ink()
         if self.calculator:
@@ -1127,7 +1356,9 @@ class LessonWindow(Gtk.ApplicationWindow):
             self.board._cancel_ink()
         self.board.code_tool = tool == "code"
         self.board.line_style = self.prefs.line_style if tool == "line" else None
-        self.board.set_shape_tool(self.prefs.shape_kind if tool == "shape" else None)
+        kind = self.prefs.shape_kind if tool == "shape" else None
+        fill = getattr(self.prefs, kind + "_fill", "") if kind else ""
+        self.board.set_shape_tool(kind, tuple(rgba(fill)) if fill else None)
         self.board._cursor()
         for kind, choice in self.shape_choices.items():
             context = choice.get_style_context()
@@ -1184,6 +1415,7 @@ class LessonWindow(Gtk.ApplicationWindow):
         slider.set_value_pos(Gtk.PositionType.RIGHT)
         slider.set_size_request(184, -1)
         slider.set_hexpand(True)
+        slider.set_tooltip_text(name)
         slider.get_accessible().set_name(name)
         slider.connect("format-value", lambda _, val: f"{val:.0f}{unit}")
         bind_slider_wheel(slider, 5 if unit == "%" else 1)
@@ -1218,11 +1450,10 @@ class LessonWindow(Gtk.ApplicationWindow):
     def refresh_palette(self):
         for slot, swatch in enumerate(self.color_buttons):
             number = slot + 1
-            action = (self.shortcut_hint("edit_color", "Selected · Edit") if slot == self.prefs.color_slot
-                      else self.shortcut_hint(f"color{number}", "Select"))
-            label = f"Pen color {number} · {self.prefs.colors[slot].upper()}\n{action}"
+            label = (self.shortcut_hint("edit_color", "Edit color") if slot == self.prefs.color_slot
+                     else self.shortcut_hint(f"color{number}", "Pen color"))
             swatch.set_tooltip_text(label)
-            swatch.get_accessible().set_name(label)
+            swatch.get_accessible().set_name(f"{label} · {self.prefs.colors[slot]}")
             swatch.queue_draw()
 
     def choose_slot(self, button, slot):
@@ -1242,8 +1473,7 @@ class LessonWindow(Gtk.ApplicationWindow):
             return
         color = Gdk.RGBA()
         color.parse(self.prefs.colors[slot])
-        color.alpha = 1 - self.prefs.transparency / 100
-        self.color_dialog = choose_color(self, color, lambda rgba: self.change_color(slot, rgba))
+        self.color_dialog = choose_color(self, color, lambda rgba: self.change_color(slot, rgba), alpha=False)
         self.color_dialog.set_title(f"Pen color {slot + 1}")
         self.color_dialog.connect("destroy", self.color_dialog_closed)
 
@@ -1252,7 +1482,6 @@ class LessonWindow(Gtk.ApplicationWindow):
 
     def change_color(self, slot, color):
         self.prefs.colors[slot] = color_hex(color)[:7]
-        self.transparency.set_value(round((1 - color.alpha) * 100))
         self.refresh_palette()
         self.apply_pen()
 
@@ -1284,10 +1513,17 @@ class LessonWindow(Gtk.ApplicationWindow):
         self.apply_pen()
 
     def update_ink(self):
-        if self.tool == "line" and self.prefs.line_color:
-            self.board.set_ink(self.prefs.line_color[:7], self.prefs.width, self.line_ink().alpha)
-            return
-        self.board.set_ink(self.prefs.ink, self.prefs.width, 1 - self.prefs.transparency / 100)
+        line = rgba(self.prefs.line_color)
+        # Ctrl-drag and the temporary arrow shortcut create real LineItems too.
+        self.board.line_ink = (line.red, line.green, line.blue), line.alpha
+        outline = getattr(self.prefs, self.prefs.shape_kind + "_outline") if self.tool == "shape" else ""
+        if outline:
+            self.board.set_ink(outline[:7], self.prefs.width, rgba(outline).alpha)
+        elif self.tool == "line":
+            self.board.set_ink(self.prefs.line_color[:7], self.prefs.width, line.alpha)
+        else:
+            opacity = 1 - self.prefs.transparency / 100 if self.tool == "pen" else 1
+            self.board.set_ink(self.prefs.ink, self.prefs.width, opacity)
 
     def apply_pen(self):
         self.update_ink()
@@ -1328,9 +1564,9 @@ class LessonWindow(Gtk.ApplicationWindow):
         if self.thumbnails.job_page:
             self.refresh_thumbnail(self.thumbnails.job_page)
         icon = "weather-clear-symbolic" if dark else "weather-clear-night-symbolic"
-        title = "Switch to day mode" if dark else "Switch to dark mode"
+        title = "Day mode" if dark else "Dark mode"
         self.theme_button.set_image(Gtk.Image.new_from_icon_name(icon, Gtk.IconSize.BUTTON))
-        self.theme_button.set_tooltip_text(title)
+        self.theme_button.set_tooltip_text(self.shortcut_hint("theme", title))
         self.theme_button.get_accessible().set_name(title)
 
     def toggle_theme(self, *_):
@@ -1340,13 +1576,24 @@ class LessonWindow(Gtk.ApplicationWindow):
             GLib.source_remove(self.pref_save_timer)
         self.save_preferences()
 
-    def web_layout_changed(self, change, forward=True):
+    def object_layout_changed(self, change, forward=True):
         # Single-block corner drags while inactive use the selection history.
         if isinstance(change, ItemChange):
             before, after = change.before, change.after
-        elif isinstance(change, GroupChange) and len(change.items) == 1 and not change.ink:
+        elif isinstance(change, GroupChange):
+            if len(change.items) != 1 or change.ink:
+                for before, after in change.items:
+                    if isinstance(after, WebItem):
+                        self.calculator.restore_layout(after if forward else before)
+                return
             before, after = change.items[0]
         else:
+            return
+        if isinstance(before, TableItem) and isinstance(after, TableItem):
+            if (before.width, before.height) != (after.width, after.height):
+                item = after if forward else before
+                self.remember_option("table_cell_size", (item.width/len(item.cells[0]),
+                                                         item.height/len(item.cells)))
             return
         if not isinstance(before, WebItem) or not isinstance(after, WebItem):
             return
@@ -1359,7 +1606,9 @@ class LessonWindow(Gtk.ApplicationWindow):
     def stroke_committed(self):
         self.files.changed()
         page = self.pages[self.index]
-        self.web_layout_changed(page.strokes[-1])
+        self.object_layout_changed(page.strokes[-1])
+        if isinstance(page.strokes[-1], (Park, RestorePark)):
+            self.park_tabs.sync()
         page.undo_order.append(next(self.history_order))
         self.clear_redo_history()
         self.refresh_thumbnail(page)
@@ -1377,6 +1626,8 @@ class LessonWindow(Gtk.ApplicationWindow):
         self.page_sidebar.invalidate_thumbnail(page)
 
     def clear_ink(self):
+        if self.board.trash.active:
+            return
         self.finish_editors(deselect=True)
         self.board.clear_ink()
 
@@ -1442,7 +1693,9 @@ class LessonWindow(Gtk.ApplicationWindow):
             change = page.strokes.pop()
             page.undo_order.pop()
             page.redo_strokes.append((next(self.history_order), change))
-        self.web_layout_changed(change, redo)
+        self.object_layout_changed(change, redo)
+        if isinstance(change, (Park, RestorePark)):
+            self.park_tabs.sync()
         if isinstance(change, BackgroundChange):
             self.apply_background(page, change.after if redo else change.before)
         if isinstance(change, OrientationChange):
@@ -1507,8 +1760,13 @@ class LessonWindow(Gtk.ApplicationWindow):
             self.code_editor.reposition()
         if self.text_overlay:
             self.text_overlay.reposition()
+        if hasattr(self, "park_tabs") and self._tab_page is not self.board._strokes:
+            self._tab_page = self.board._strokes
+            self.park_tabs.sync()
         loaded = bool(self.pages)
         name = self.pages[self.index].document.name if loaded else ""
+        if self.timers:
+            self.timers.sync()
         self.files.sync()
         if self.files.path:
             name = self.files.path.name
@@ -1523,12 +1781,12 @@ class LessonWindow(Gtk.ApplicationWindow):
         self.pan_button.set_sensitive(loaded and not self.importing)
         self.line_button.set_sensitive(loaded and not self.importing)
         self.code_button.set_sensitive(loaded and not self.importing)
+        self.insert_table_button.set_sensitive(loaded and not self.importing and not self.pending_page)
         for control in (self.calculator_button, self.browser_button):
             control.set_sensitive(loaded and not self.importing and not self.pending_page)
         self.shape_button.set_sensitive(loaded and not self.importing)
         self.text_button.set_sensitive(loaded and not self.importing)
         self.add_page_button.set_sensitive(not self.importing)
-        self.footer.set_sensitive(loaded or bool(self.undone_additions))
         self.zoom_label.set_sensitive(loaded)
         self.fit_button.set_sensitive(loaded)
         self.undo_button.set_sensitive(self.history_action(False) is not None)
@@ -1572,11 +1830,11 @@ class LessonWindow(Gtk.ApplicationWindow):
         if self.closed or self.importing or self.chooser:
             return GLib.SOURCE_REMOVE
         # A direct GTK dialog also works when the desktop portal is unavailable.
-        chooser = Gtk.FileChooserDialog(title="Place on this page" if insert else "Add as separate pages",
+        chooser = Gtk.FileChooserDialog(title=COMMANDS["import_here" if insert else "import"][0],
                                         transient_for=self, modal=True, destroy_with_parent=True,
                                         action=Gtk.FileChooserAction.OPEN)
-        chooser.add_buttons("Cancel", Gtk.ResponseType.CANCEL,
-                            "Place" if insert else "Add", Gtk.ResponseType.ACCEPT)
+        dialog_button(chooser, "Cancel", Gtk.ResponseType.CANCEL)
+        dialog_button(chooser, "Place" if insert else "Add", Gtk.ResponseType.ACCEPT)
         chooser.set_default_response(Gtk.ResponseType.ACCEPT)
         chooser.set_select_multiple(True)
         chooser.connect("key-press-event", cancel_on_escape)
@@ -1599,7 +1857,7 @@ class LessonWindow(Gtk.ApplicationWindow):
             else:
                 self.import_files(files)
         chooser.connect("response", respond)
-        chooser.show()
+        self.files.show_chooser(chooser)
         return GLib.SOURCE_REMOVE
 
     def on_result(self, future, callback):
@@ -1610,6 +1868,7 @@ class LessonWindow(Gtk.ApplicationWindow):
         future.add_done_callback(lambda _: GLib.idle_add(deliver))
 
     def replace_lesson(self, pages, index, surface):
+        self.timers.clear()
         self.cancel_navigation()
         self.cache.clear()
         self.additions.clear()
@@ -1719,6 +1978,10 @@ class LessonWindow(Gtk.ApplicationWindow):
                 web_blocks.append(item)
             items.append(item)
         strokes = [BoardContent(tuple(items), ink, order)] if items or ink else []
+        for group in parked_groups(page.strokes):
+            parked = tuple(self.calculator.duplicate(item) if isinstance(item, WebItem) else item
+                           for item in group.content.items)
+            strokes.append(replace(group, targets=frozenset(), content=replace(group.content, items=parked)))
         duplicate = Page(page.document, page.number, strokes=strokes,
                          code_positions=page.code_positions.copy())
         position = self.index + 1
@@ -1738,6 +2001,8 @@ class LessonWindow(Gtk.ApplicationWindow):
             self.pages[self.index], self.pages[dest] = self.pages[dest], page
             self.files.changed()
             self.index = self.target = dest
+            if self.timers.cards:
+                self.timers.update()
             self.message("")
             self.sync()
 
@@ -1752,7 +2017,7 @@ class LessonWindow(Gtk.ApplicationWindow):
         self.additions[:] = [addition for addition in self.additions if addition.pages]
 
     def remove_preview_page(self, page):
-        if not self.is_current_page(page):
+        if not self.is_current_page(page) or not self.timers.can_delete_page(page):
             return
         self.finish_editors(deselect=True)
         self.cancel_navigation()
@@ -1903,7 +2168,7 @@ class LessonWindow(Gtk.ApplicationWindow):
         self.finish_editors()
         self.fullscreen_bars.layout(fullscreen)
         icon = "view-restore-symbolic" if fullscreen else "view-fullscreen-symbolic"
-        title = "Exit fullscreen (Esc)" if fullscreen else self.shortcut_hint("fullscreen", "Present fullscreen")
+        title = self.shortcut_hint("fullscreen", "Full screen")
         self.present_button.set_image(Gtk.Image.new_from_icon_name(icon, Gtk.IconSize.BUTTON))
         self.present_button.set_tooltip_text(title)
         self.present_button.get_accessible().set_name(title)
@@ -1937,25 +2202,54 @@ class LessonWindow(Gtk.ApplicationWindow):
         self._held_deletes.pop(event.hardware_keycode, None)
         return False
 
+    def cancel_move(self):
+        self.park_tabs.cancel()
+        if self.timers and self.timers.moving:
+            self.timers.moving.cancel_move()
+            return
+        self.mover.cancel()
+        if self.board.trash.active:
+            self.calculator._cancel()
+            self.text_overlay.cancel_drag()
+            self.board._cancel_ink()
+            self.board.trash.reset()
+
     def window_blurred(self, *_):
+        self.cancel_move()
         self.arrow_key = self.board.quick_arrow = None
         self._held_deletes.clear()
         return False
 
     def key_press(self, widget, event):
+        if (self.park_tabs.press or self.mover.active or self.board.trash.active) and event.keyval == Gdk.KEY_Escape:
+            self.cancel_move()
+            return True
+        if self.timers.settings:
+            if event.keyval == Gdk.KEY_Escape:
+                self.timers.settings.close()
+                return True
+            return False
+        if self.tables.key(event):
+            return True
         if event.keyval == Gdk.KEY_Escape:
             # Dismiss the top menu before changing editors, selection or fullscreen.
             popup = Gtk.grab_get_current()
             if isinstance(popup, Gtk.Popover):
                 popup.popdown()
                 return True
-            for menu in (self.add_page_button, self.pen_button, self.eraser_button,
-                         self.line_button, self.shape_button):
+            for menu in self.tool_menus:
                 if menu.get_active():
                     menu.set_active(False)
                     self.board.grab_focus()
                     return True
         action = self.shortcuts.lookup(event)
+        if action == "snapshot" and (self.calculator.active or self.code_pin.get_visible()):
+            # Bare printable keys still belong to the focused editor.
+            editing = (self.calculator.active or self.code_editor.active or self.tables.item
+                       or isinstance(self.get_focus(), (Gtk.Editable, Gtk.TextView)))
+            if not editing or event.state & Gdk.ModifierType.CONTROL_MASK:
+                self.pins.pin()
+                return True
         if action in self.files.rows:
             # Never treat an ordinary typed letter as a file command.
             editor = self.calculator.active or self.code_editor.active or isinstance(
@@ -1963,6 +2257,12 @@ class LessonWindow(Gtk.ApplicationWindow):
             if not editor or event.state & Gdk.ModifierType.CONTROL_MASK:
                 self.files.run(action)
                 return True
+        if self.tables.item:
+            # Editing a cell owns Delete, typing and clipboard shortcuts.
+            if action in ("undo", "redo") and event.state & Gdk.ModifierType.CONTROL_MASK:
+                self.apply_history(action == "redo")
+                return True
+            return False
         if self.calculator.active:
             if event.keyval == Gdk.KEY_Escape:
                 self.calculator.finish(select=True)
@@ -2027,7 +2327,7 @@ class LessonWindow(Gtk.ApplicationWindow):
                         or isinstance(self.get_focus(), (Gtk.Editable, Gtk.TextView))
                         or self.chooser or self.color_dialog or self.text_controls.color_dialog
                         or Gtk.grab_get_current() or (modifiers and not clear_page)
-                        or any(button.get_active() for button in (self.pen_button, self.eraser_button, self.line_button, self.shape_button, self.add_page_button))):
+                        or any(button.get_active() for button in self.tool_menus)):
                     return False
                 if not repeated:
                     self._held_deletes[code] = True
@@ -2066,11 +2366,22 @@ class LessonWindow(Gtk.ApplicationWindow):
                 self.text_overlay.finish()
                 return True
             return False
-        if (self.tool == "pointer" and not editing_zoom and not self.importing
-                and not event.state & Gtk.accelerator_get_default_mod_mask()
-                and not (self.chooser or self.color_dialog or Gtk.grab_get_current())
-                and not self.add_page_button.get_active()):
+        plain_board_key = (not editing_zoom and not self.importing
+                           and not event.state & Gtk.accelerator_get_default_mod_mask()
+                           and not (self.chooser or self.color_dialog or Gtk.grab_get_current())
+                           and not self.add_page_button.get_active())
+        if (plain_board_key and self.board.selected_objects and not field
+                and not isinstance(self.get_focus(), Gtk.Range) and not self.board.crop):
+            if self.tables.navigate(event.keyval):
+                return True
+            if event.keyval in ARROW_STEPS:
+                self.board.nudge_selection(*ARROW_STEPS[event.keyval])
+                return True
+        if self.tool == "pointer" and plain_board_key:
             if key in ("Delete", "KP_Delete") and self.board.delete_selection():
+                return True
+            if key == "Escape" and self.board.table_range is not None:
+                self.board.set_table_range(None)
                 return True
             if key == "Escape" and self.board.clear_selection():
                 return True
@@ -2108,7 +2419,7 @@ class LessonWindow(Gtk.ApplicationWindow):
             return False
         if (self.page_sidebar.opened and key in ("Up", "Down", "KP_Up", "KP_Down")
                 and not event.state & Gtk.accelerator_get_default_mod_mask()
-                and not any(button.get_active() for button in (self.pen_button, self.eraser_button, self.line_button, self.shape_button, self.add_page_button))):
+                and not any(button.get_active() for button in self.tool_menus)):
             self.page_sidebar.navigate_offset(-1 if key in ("Up", "KP_Up") else 1)
             return True
         if self.pen_button.get_active() or self.eraser_button.get_active():
@@ -2152,8 +2463,31 @@ class LessonWindow(Gtk.ApplicationWindow):
             self.undo()
         elif action == "redo":
             self.redo()
-        elif action == "import":
-            self.choose_files()
+        elif action in ("import", "import_here"):
+            self.choose_files(insert=action == "import_here")
+        elif action in ("timer", "stopwatch"):
+            self.close_tool_menus()
+            self.timers.open().set_mode(action == "stopwatch")
+        elif action == "table" and self.insert_table_button.get_sensitive():
+            self.insert_table_button.set_active(True)
+        elif action in SHAPES and self.shape_button.get_sensitive():
+            self.close_tool_menus()
+            self.choose_shape(self.shape_choices[action], action)
+        elif action == "group":
+            return self.board.group_selection()
+        elif action == "ungroup":
+            return self.board.ungroup_selection()
+        elif action in ("flip_horizontal", "flip_vertical"):
+            return self.board.flip_selection(action == "flip_horizontal")
+        elif action == "double_arrow" and self.pages:
+            self.close_tool_menus()
+            self.set_line_style("both")
+            self.select_tool("line")
+            self.board.grab_focus()
+        elif action == "theme":
+            self.toggle_theme()
+        elif action == "previews" and self.pages:
+            self.page_sidebar.toggle()
         elif action in ("calculator", "browser") and self.pages:
             self.calculator.insert(browser=action == "browser")
         elif action == "duplicate_page" and self.pages:
@@ -2187,6 +2521,7 @@ class LessonWindow(Gtk.ApplicationWindow):
 
     def cleanup(self, *_):
         self.closed = True
+        self.timers.clear()
         self.pins.cancel()
         self.files.cleanup()
         if self.chooser_idle:
@@ -2205,7 +2540,7 @@ class LessonWindow(Gtk.ApplicationWindow):
 
 class LessonApp(Gtk.Application):
     def __init__(self):
-        super().__init__(application_id="io.lessonboard.Desktop", flags=Gio.ApplicationFlags.NON_UNIQUE)
+        super().__init__(application_id=APP_ID, flags=Gio.ApplicationFlags.NON_UNIQUE)
         self.window = None
         self.initial_paths = []
 
@@ -2216,7 +2551,7 @@ class LessonApp(Gtk.Application):
                 "gtk-font-name", "JetBrains Mono,JetBrainsMono Nerd Font,monospace 9"
             )
             css = Gtk.CssProvider()
-            css.load_from_data(CSS)
+            css.load_from_data(CSS + TIMER_CSS)
             Gtk.StyleContext.add_provider_for_screen(Gdk.Screen.get_default(), css, Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION)
             self.window = LessonWindow(self)
             self.window.import_files(self.initial_paths)
@@ -2224,6 +2559,15 @@ class LessonApp(Gtk.Application):
 
 
 if __name__ == "__main__":
+    GLib.set_application_name("Lessonboard")
+    if sys.platform == "linux":
+        # Match Wayland's app ID and X11's window class to the desktop file.
+        GLib.set_prgname(APP_ID)
+        Gdk.set_program_class("Lessonboard")
+        try:
+            refresh_registered_icon()
+        except (OSError, UnicodeError) as error:
+            print(f"Unable to refresh Lessonboard icon: {error}", file=sys.stderr)
     app = LessonApp()
     app.initial_paths = sys.argv[1:]
     raise SystemExit(app.run(sys.argv[:1]))

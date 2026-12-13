@@ -1,7 +1,7 @@
 """On-demand GTK shortcut lookup and key capture."""
 from gi.repository import Gdk, Gtk
 
-from shortcuts import COMMANDS, REFERENCE, cancel_on_escape, chord
+from shortcuts import COMMANDS, REFERENCE, cancel_on_escape, chord, dialog_button
 
 
 class ShortcutEditor(Gtk.Dialog):
@@ -10,18 +10,18 @@ class ShortcutEditor(Gtk.Dialog):
                          destroy_with_parent=True)
         self.host = window
         self.bindings = window.shortcuts
-        self.set_default_size(540, 460)
-        self.add_button("Close", Gtk.ResponseType.CLOSE)
+        self.host_size = None
+        dialog_button(self, "Close", Gtk.ResponseType.CLOSE)
         self.connect("key-press-event", cancel_on_escape)
         self.connect("response", lambda *_: self.destroy())
         box = self.get_content_area()
-        box.set_border_width(8)
-        box.set_spacing(6)
         self.search = Gtk.SearchEntry()
+        self.search.set_tooltip_text("Search shortcuts")
         self.search.set_placeholder_text("Find an action or shortcut")
         box.pack_start(self.search, False, False, 0)
         self.model = Gtk.ListStore(str, str, str)
         self.table = Gtk.TreeView(model=self.model)
+        self.table.set_tooltip_column(1)
         for index, title in enumerate(("Action", "Shortcut"), 1):
             column = Gtk.TreeViewColumn(title, Gtk.CellRendererText(), text=index)
             column.set_expand(index == 1)
@@ -31,11 +31,11 @@ class ShortcutEditor(Gtk.Dialog):
         box.pack_start(scroll, True, True, 0)
         bar = Gtk.Box(spacing=6)
         box.pack_start(bar, False, False, 0)
-        self.edit = Gtk.Button(label="Change shortcut")
-        self.reset = Gtk.Button(label="Restore default")
+        self.edit = Gtk.Button()
+        self.reset = Gtk.Button()
         bar.add(self.edit)
         bar.add(self.reset)
-        self.reset_all = Gtk.Button(label="Restore all defaults…")
+        self.reset_all = Gtk.Button()
         bar.pack_end(self.reset_all, False, False, 0)
         self.status = Gtk.Label(xalign=0)
         self.status.set_line_wrap(True)
@@ -46,9 +46,30 @@ class ShortcutEditor(Gtk.Dialog):
         self.table.connect("row-activated", self.capture)
         self.table.get_selection().connect("changed", self.selection_changed)
         self.search.connect("search-changed", self.refresh)
+        self.fit_window(window, window.get_allocation())
+        resize = window.connect("size-allocate", self.fit_window)
+        self.connect("destroy", lambda *_: window.disconnect(resize))
         self.refresh()
         self.show_all()
         self.search.grab_focus()
+
+    def fit_window(self, window, allocation):
+        size = (min(540, max(320, round(allocation.width*.7))),
+                min(460, max(260, round(allocation.height*.72))))
+        if size == self.host_size:
+            return
+        self.host_size = size
+        compact = size[0] < 500 or size[1] < 400
+        for button, short, long in ((self.edit, "Change", "Change shortcut"),
+                                    (self.reset, "Reset", "Restore default"),
+                                    (self.reset_all, "Reset all…", "Restore all defaults…")):
+            button.set_label(short if compact else long)
+            button.set_tooltip_text(long)
+            button.get_accessible().set_name(long)
+        box = self.get_content_area()
+        box.set_border_width(4 if compact else 8)
+        box.set_spacing(3 if compact else 6)
+        self.resize(*size)
 
     def selected(self):
         model, row = self.table.get_selection().get_selected()
@@ -88,8 +109,8 @@ class ShortcutEditor(Gtk.Dialog):
                                    message_type=Gtk.MessageType.QUESTION,
                                    text="Restore all default keyboard shortcuts?")
         dialog.format_secondary_text("This removes all custom keyboard shortcuts.")
-        dialog.add_button("Cancel", Gtk.ResponseType.CANCEL)
-        dialog.add_button("Restore defaults", Gtk.ResponseType.ACCEPT)
+        dialog_button(dialog, "Cancel", Gtk.ResponseType.CANCEL)
+        dialog_button(dialog, "Restore defaults", Gtk.ResponseType.ACCEPT)
         dialog.set_default_response(Gtk.ResponseType.CANCEL)
         dialog.connect("key-press-event", cancel_on_escape)
 
@@ -111,8 +132,8 @@ class ShortcutEditor(Gtk.Dialog):
         if not action:
             return
         dialog = Gtk.Dialog(title=COMMANDS[action][0], transient_for=self, modal=True, destroy_with_parent=True)
-        dialog.add_button("Cancel", Gtk.ResponseType.CANCEL)
-        dialog.add_button("Remove shortcut", Gtk.ResponseType.REJECT)
+        dialog_button(dialog, "Cancel", Gtk.ResponseType.CANCEL)
+        dialog_button(dialog, "Remove shortcut", Gtk.ResponseType.REJECT)
         prompt = Gtk.Label(label="Press the new key combination.", margin=12)
         dialog.get_content_area().add(prompt)
         def pressed(_, event):

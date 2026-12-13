@@ -20,22 +20,23 @@ import zlib
 
 import cairo
 
-from canvas import Stroke, layer_order, visible_ink, visible_page_items
+from canvas import Park, Stroke, layer_order, parked_groups, visible_ink, visible_page_items
 from codeitem import CodeItem, LANGUAGES
 from documents import BlankDocument, ImageDocument, PdfDocument, MAX_SOURCE_PIXELS
 from lineitem import LineItem, STYLES
 from pageitems import CalculatorItem, ImageItem, PageAddition, WebItem
-from shapes import ShapeItem, SHAPES
+from shapes import AXES, ShapeItem, SHAPES
+from tableitem import LIMIT, MAX_TEXT, MAX_WIDTH as TABLE_MAX_WIDTH, TableItem
 from textlayer import Span, TextItem
 
 
-_VERSION = 1
+_VERSION = 5
 _MANIFEST = "lesson.json"
 _MAX_JSON = 32 << 20
 _MAX_ASSETS = 1024 << 20
 _MAX_PAGES = 10_000
 _MAX_PIXELS = 128_000_000
-_TYPES = {"text": TextItem, "code": CodeItem, "shape": ShapeItem, "line": LineItem,
+_TYPES = {"table": TableItem, "text": TextItem, "code": CodeItem, "shape": ShapeItem, "line": LineItem,
           "image": ImageItem, "browser": WebItem, "calculator": CalculatorItem}
 _NAMES = {cls: name for name, cls in _TYPES.items()}
 
@@ -47,7 +48,10 @@ def _check(valid):
 
 def _record(obj):
     # Skip caches, in-process object identities, and Cairo handles.
-    return {f.name: getattr(obj, f.name) for f in fields(obj) if f.name not in ("key", "surface")}
+    return {f.name: getattr(obj, f.name) for f in fields(obj)
+            if f.name not in ("key", "surface")
+            and (f.name != "end_arrow" or obj.end_arrow)
+            and (f.name not in ("group_id", "group_clip") or getattr(obj, f.name) is not None)}
 
 
 def _pixel_count(total, width, height):
@@ -137,6 +141,7 @@ class _SavePixels:
 
 class _Writer:
     def __init__(self, archive, images):
+        self.version = 1
         self.cache = images
         self.archive = archive
         self.names = set()
@@ -194,8 +199,34 @@ class _Writer:
         placements = visible_page_items(operations)
         ink = tuple(visible_ink(operations))
         order = layer_order(operations, placements, ink)
+        page = dict(background=background, number=number,
+                    **self.content(PageAddition(placements, ink, order), offsets))
+        groups = parked_groups(operations)
+        if groups:
+            self.version = max(self.version, 2)
+            page["parked"] = []
+            for group in groups:
+                _check_park(group.edge, group.fraction, group.content)
+                page["parked"].append(dict(edge=group.edge, fraction=group.fraction,
+                                           content=self.content(group.content, offsets)))
+        return page
+
+    def content(self, addition, offsets):
+        # Older readers would dissolve a group (before v3) or reveal its
+        # hidden members (before v4), including those in parked selections.
+        for stroke in addition.ink:
+            if stroke.end_arrow or stroke.group_clip:
+                self.version = max(self.version, 4)
+            elif stroke.group_id:
+                self.version = max(self.version, 3)
         items = []
-        for item in placements:
+        for item in addition.items:
+            if isinstance(item, TableItem) and any("\n" in cell for row in item.cells for cell in row):
+                self.version = max(self.version, 5)  # Earlier readers reject line breaks in cells.
+            if item.group_id:
+                self.version = max(self.version, 4 if item.group_clip else 3)
+            elif isinstance(item, TableItem) or (isinstance(item, ShapeItem) and item.kind in AXES):
+                self.version = max(self.version, 2)
             data = _record(item)
             data["type"] = _NAMES[type(item)]
             if isinstance(item, ImageItem):
@@ -207,10 +238,10 @@ class _Writer:
             if isinstance(item, CodeItem) and item.key in offsets:
                 data["scroll"] = offsets[item.key]
             items.append(data)
-        page = dict(background=background, number=number, items=items, ink=ink)
-        if order:
-            page["order"] = order
-        return page
+        content = dict(items=items, ink=addition.ink)
+        if addition.order:
+            content["order"] = addition.order
+        return content
 
 
 def save_project(path, pages, index, *, images=None):
@@ -222,7 +253,8 @@ def save_project(path, pages, index, *, images=None):
         with temp:
             with ZipFile(temp, "w") as archive:
                 writer = _Writer(archive, images)
-                manifest = dict(version=_VERSION, index=index, pages=[writer.page(*p) for p in pages])
+                records = [writer.page(*p) for p in pages]
+                manifest = dict(version=writer.version, index=index, pages=records)
                 data = json.dumps(manifest, default=_record, allow_nan=False, ensure_ascii=False,
                                   separators=(",", ":")).encode()
                 if len(data) > _MAX_JSON:
@@ -255,9 +287,20 @@ def _vector(value, length, low=-100, high=100):
     return tuple(_number(n, low, high) for n in value)
 
 
+def _check_park(edge, fraction, content):
+    _check(edge in ("top", "right", "bottom", "left"))
+    _number(fraction, 0, 1)
+    _check(content.items or content.ink)
+    _check(not any(stroke.eraser for stroke in content.ink))
+
+
 def _color(value):
     _check(re.fullmatch(r"#[0-9a-fA-F]{6}(?:[0-9a-fA-F]{2})?", value))
     return value
+
+
+def _table_color(value):
+    return None if value is None else _color(value)
 
 
 def _boolean(value):
@@ -265,16 +308,30 @@ def _boolean(value):
     return value
 
 
+def _group_fields(data):
+    value = data.get("group_id")
+    if value is not None:
+        _check(isinstance(value, str) and re.fullmatch("[0-9a-f]{32}", value))
+        _check(not data.get("eraser"))
+    clip = data.get("group_clip")
+    if clip is not None:
+        clip = _vector(clip, 4)
+        _check(value is not None and clip[2] > 0 and clip[3] > 0)
+    return dict(group_id=value, group_clip=clip)
+
+
 def _stroke(data, cut=False):
     # Brush cuts are flat eraser strokes, never recursive histories.
     _check(isinstance(data, dict) and data["points"])
     _check(not cut or (data["eraser"] and not data["cuts"]))
-    return Stroke(rgb=_vector(data["rgb"], 3, 0, 1), width=_number(data["width"], 1e-12, 100),
+    arrow = _boolean(data.get("end_arrow", False))
+    _check(not arrow or not data["eraser"])
+    return Stroke(end_arrow=arrow, rgb=_vector(data["rgb"], 3, 0, 1), width=_number(data["width"], 1e-12, 100),
                   points=[_vector(point, 2) for point in _sequence(data["points"])],
                   opacity=_number(data["opacity"], 0, 1),
                   tip=None if data["tip"] is None else _vector(data["tip"], 2),
                   sample_scale=_number(data["sample_scale"], 0),
-                  eraser=_boolean(data["eraser"]),
+                  eraser=_boolean(data["eraser"]), **_group_fields(data),
                   cuts=tuple(_stroke(s, True) for s in _sequence(data["cuts"])),
                   clip=None if data["clip"] is None else _vector(data["clip"], 4),
                   brush_aspect=_number(data["brush_aspect"], 1e-8),
@@ -372,15 +429,48 @@ class _Reader:
 
     def item(self, data, offsets):
         cls = _TYPES[data["type"]]
+        group = _group_fields(data)
         pos = _vector(data["pos"], 2)
+        if cls is TableItem:
+            rows = _sequence(data["cells"])
+            _check(1 <= len(rows) <= LIMIT)
+            cols = len(_sequence(rows[0]))
+            _check(1 <= cols <= LIMIT)
+            for row in rows:
+                _check(len(_sequence(row)) == cols)
+                for text in row:
+                    _check(isinstance(text, str) and len(text) <= MAX_TEXT and
+                           not any(c in text for c in "\0\r"))
+                    text.encode("utf-8")
+            styles = {}
+            for name, size in (("fills", len(rows)*cols), ("horizontal", (len(rows)-1)*cols),
+                               ("vertical", len(rows)*(cols-1))):
+                if name != "fills":
+                    widths = _sequence(data.get(name, []))
+                    _check(len(widths) in (0, size))
+                    styles[name] = tuple(_integer(value, 0, TABLE_MAX_WIDTH) for value in widths)
+                    name += "_colors"
+                colors = _sequence(data.get(name, []))
+                _check(len(colors) in (0, size))
+                styles[name] = tuple(_table_color(value) for value in colors)
+            if data.get("crop") is not None:
+                l, t, r, b = _vector(data["crop"], 4, 0, LIMIT)
+                _check(l + 1e-6 <= r <= cols and t + 1e-6 <= b <= len(rows))
+                styles["crop"] = (l, t, r, b)
+            return TableItem(pos, _number(data["width"], 1e-12, 100),
+                             _number(data["height"], 1e-12, 100), tuple(map(tuple, rows)),
+                             border_width=_integer(data.get("border_width", 1), 0, TABLE_MAX_WIDTH),
+                             border_ink=_table_color(data.get("border_ink")),
+                             **group, **styles)
         if cls is TextItem:
             _check(data["align"] in ("left", "center", "right"))
-            return TextItem(pos=pos, **_text_fields(data), align=data["align"],
+            return TextItem(pos=pos, **group, **_text_fields(data), align=data["align"],
                             color=_color(data["color"]), spans=tuple(_spans(data)))
         if cls is CodeItem:
             _check(data["language"] in LANGUAGES and data["theme"] in ("match", "light", "dark"))
             _check(data["width"] is not None)
-            item = CodeItem(pos=pos, **_text_fields(data), language=data["language"], theme=data["theme"],
+            item = CodeItem(pos=pos, **group, **_text_fields(data),
+                            language=data["language"], theme=data["theme"],
                             indent_width=_integer(data["indent_width"], 1, 8),
                             **{k: _boolean(data[k]) for k in ("guides", "line_numbers", "wrap", "height_is_fixed")},
                             **{k: None if data[k] is None else _number(data[k], .01)
@@ -389,13 +479,21 @@ class _Reader:
                 offsets[item.key] = _number(data["scroll"], 0, 1e10)
             return item
         if cls in (ShapeItem, LineItem):
-            args = dict(pos=pos, rgb=_vector(data["rgb"], 3, 0, 1),
+            args = dict(pos=pos, **group, rgb=_vector(data["rgb"], 3, 0, 1),
                         line=_number(data["line"], 1e-9, 100), opacity=_number(data["opacity"], 0, 1))
             if cls is LineItem:
                 _check(data["style"] in STYLES)
                 return LineItem(**args, style=data["style"], vector=_vector(data["vector"], 2))
             _check(data["kind"] in SHAPES and data["outline_style"] in ("solid", "dotted"))
-            return ShapeItem(**args, kind=data["kind"], outline_style=data["outline_style"],
+            crop = data.get("crop")
+            if crop is not None:
+                _check(data["kind"] in AXES)
+                crop = _vector(crop, 4, 0, 1)
+                l, t, r, b = crop
+                _check(r-l >= 1e-9 and b-t >= 1e-9)
+                ax, ay = (0, 1) if data["kind"] == "quadrant" else (.5, .5)
+                _check(l <= ax <= r or t <= ay <= b)
+            return ShapeItem(**args, kind=data["kind"], outline_style=data["outline_style"], crop=crop,
                              width=_number(data["width"], 1e-12, 100), height=_number(data["height"], 1e-12, 100),
                              fill=None if data["fill"] is None else _vector(data["fill"], 4, 0, 1),
                              angle=_number(data["angle"]), flip_x=_boolean(data["flip_x"]),
@@ -406,16 +504,36 @@ class _Reader:
             crop = tuple(_integer(n) for n in _sequence(crop))
             left, top, right, bottom = crop
             _check(left < right <= image.get_width() and top < bottom <= image.get_height())
-        layout = {} if cls is ImageItem else {k: _number(data[k], 1) for k in ("layout_width", "layout_height")}
+        if cls is ImageItem:
+            layout = {k: _boolean(data.get(k, False)) for k in ("flip_x", "flip_y")}
+        else:
+            layout = {k: _number(data[k], 1) for k in ("layout_width", "layout_height")}
         return cls(image, pos, _number(data["width"], 1e-12, 100), crop=crop,
-                   stretch_y=_number(data["stretch_y"], 1e-8), **layout)
+                   stretch_y=_number(data["stretch_y"], 1e-8), **group, **layout)
 
     def page(self, data):
         document = self.document(data["background"])
         number = _integer(data["number"], 0, document.count - 1)
         offsets = {}
+        visible = self.content(data, offsets)
+        operations = [visible] if visible.items or visible.ink else []
+        for group in _sequence(data.get("parked", [])):
+            edge, fraction, raw = group["edge"], group["fraction"], group["content"]
+            # Parked groups are flat selections, never another page or history.
+            _check(isinstance(raw, dict) and raw.keys() <= {"items", "ink", "order"})
+            content = self.content(raw, offsets)
+            _check_park(edge, fraction, content)
+            operations.append(Park(frozenset(), edge, fraction, content))
+        return document, number, operations, offsets
+
+    def content(self, data, offsets):
         items = tuple(self.item(row, offsets) for row in _sequence(data["items"]))
         ink = tuple(_stroke(row) for row in _sequence(data["ink"]))
+        frames = {}
+        for members in (items, ink):
+            for obj in members:
+                if obj.group_id:
+                    _check(frames.setdefault(obj.group_id, obj.group_clip) == obj.group_clip)
         order = ()
         if "order" in data:
             # Eraser strokes retain their ink indices but aren't selectable layers.
@@ -425,7 +543,7 @@ class _Reader:
             _check(len(values) == len(indices))
             order = tuple(_integer(i) for i in values)
             _check(set(order) == indices)
-        return document, number, [PageAddition(items, ink, order)] if items or ink else [], offsets
+        return PageAddition(items, ink, order)
 
 
 def load_project(path):
@@ -439,7 +557,7 @@ def load_project(path):
                    sum(f.file_size for f in entries) <= _MAX_ASSETS + _MAX_JSON)
             _check(archive.getinfo(_MANIFEST).file_size <= _MAX_JSON)
             data = json.loads(archive.read(_MANIFEST))
-            if data["version"] != _VERSION:
+            if data["version"] not in (1, 2, 3, 4, _VERSION):
                 raise ValueError("This project needs a different version of Lessonboard.")
             pages = _sequence(data["pages"])
             _check(0 < len(pages) <= _MAX_PAGES)

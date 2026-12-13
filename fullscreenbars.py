@@ -146,6 +146,10 @@ class FullscreenBars:
         edge = 8
         if not 0 <= x < width or not 0 <= y < height:
             return False, False, False
+        # Hovering a tab should neither reveal a hidden bar over it nor
+        # retract an already visible bar and move the tab out from under it.
+        if self.window.park_tabs.press or self.window.park_tabs.contains(x, y):
+            return tuple(bar.get_visible() for bar in self.bars)
         header = y < (self.header.get_allocated_height() if self.header.get_visible() else edge)
         footer = y >= height - (self.footer.get_allocated_height() if self.footer.get_visible() else edge)
         side = self.window.prefs.toolbar
@@ -171,7 +175,7 @@ class FullscreenBars:
 
     def _pinned(self, bar):
         if bar is self.footer:
-            return self.window.get_focus() == self.window.zoom_label or self.window.actions_button.get_active()
+            return self.window.board.trash.active or self.window.get_focus() == self.window.zoom_label or self.window.actions_button.get_active()
         if bar is self.header:
             return self.window.chooser is not None
         if bar is self.tools:

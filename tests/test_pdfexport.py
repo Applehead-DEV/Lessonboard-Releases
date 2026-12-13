@@ -84,6 +84,26 @@ class PdfExportTests(unittest.TestCase):
         self.assertIn("row39", text)
         self.assertNotIn("row0", text)
 
+    @unittest.skipUnless(Gtk.init_check()[0], "requires a GTK display")
+    def test_group_crop_hides_text_pixels_and_ink(self):
+        group = dict(group_id="c"*32, group_clip=(.15, .1, .35, .7))
+        title = TextItem("Visible", "#000000", 18, (.18, .12), 960, **group)
+        hidden = TextItem("Hidden", "#000000", 18, (.6, .12), 960, **group)
+        shape = ShapeItem("square", (.5, .5), .35, .2, (0, 0, 0), .01, 1,
+                          fill=(1, 0, 0, 1), **group)
+        ink = Stroke((0, 0, 1), .02, [(.25, .5), (.75, .5)], **group)
+        items = PageAddition((title, hidden, shape), (ink,))
+        write_pdf(self.path, [(self.blank, 0, (items,))])
+        doc = PdfDocument(self.path)
+        text = doc._pdf.get_page(0).get_text()
+        self.assertIn("Visible", text)
+        self.assertNotIn("Hidden", text)
+        page = doc.render(0, 960)
+        self.assertEqual(pixel(page, .4, .45), (255, 0, 0))
+        self.assertEqual(pixel(page, .4, .5), (0, 0, 255))
+        self.assertEqual(pixel(page, .6, .45), (255, 255, 255))
+        self.assertEqual(pixel(page, .6, .5), (255, 255, 255))
+
     def test_cancel_and_errors_leave_destination_untouched(self):
         self.path.write_bytes(b"previous")
         job = iter_pdf(self.path, [(self.blank, 0, ())])

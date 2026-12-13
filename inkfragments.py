@@ -86,7 +86,9 @@ def split_stroke(pen, cuts, geometry, paint):
     cr = cairo.Context(image)
     cr.translate(-left, -top)
     cr.scale(density, density)
-    paint(cr, page, pen, coverage=True)
+    # A group crop is reversible. Splitting only the visible portion would
+    # permanently discard hidden ink, even on a cut through a different mark.
+    paint(cr, page, replace(pen, group_clip=None) if pen.group_clip else pen, coverage=True)
     for cut in cuts:
         paint(cr, page, cut)
     regions = connected_regions(image)

@@ -7,10 +7,12 @@ import shutil
 import subprocess
 import sys
 from tempfile import TemporaryDirectory
+from urllib.error import HTTPError
 from urllib.request import Request, urlopen
 
 # AppImage/type2-runtime fedfad5. Never execute an unverified runtime.
 RUNTIME_URL = "https://api.github.com/repos/AppImage/type2-runtime/releases/assets/657374641"
+RUNTIME_DOWNLOAD = "https://github.com/AppImage/type2-runtime/releases/download/continuous/runtime-x86_64"
 RUNTIME_SHA256 = "617aa77314d57c8b8e4fae9c3f0b35af7b30d5529cb69e98f64f92510ed98a46"
 
 
@@ -19,8 +21,16 @@ def runtime():
         data = Path(source).read_bytes()
     else:
         request = Request(RUNTIME_URL, headers={"Accept": "application/octet-stream"})
-        with urlopen(request, timeout=60) as response:
-            data = response.read()
+        try:
+            with urlopen(request, timeout=60) as response:
+                data = response.read()
+        except HTTPError as error:
+            if error.code not in (403, 429):
+                raise
+            # Shared runners can exhaust GitHub's anonymous API quota. The
+            # direct asset must still match exactly the same pinned digest.
+            with urlopen(RUNTIME_DOWNLOAD, timeout=60) as response:
+                data = response.read()
     if sha256(data).hexdigest() != RUNTIME_SHA256:
         raise SystemExit("AppImage runtime checksum mismatch. Check the pinned release.")
     return data

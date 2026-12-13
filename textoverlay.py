@@ -7,6 +7,7 @@ import gi
 gi.require_version("Gtk", "3.0")
 from gi.repository import Gdk, GLib, Gtk
 
+from movegrip import move_handle, size_buttons, toolbar_side
 from texteditor import InlineTextControls
 from textlayer import TEXT_CURSORS, Span, TextDrag, edit_frame_action, paint_selection
 
@@ -35,8 +36,14 @@ class PageTextOverlay:
         self.outline.set_app_paintable(True)
         self.outline.connect("draw", self.draw_outline)
         self.frame = Gtk.EventBox()
-        self.frame.add(self.controls.toolbar)
-        self.controls.toolbar.show_all()
+        row = Gtk.Box()
+        row.get_style_context().add_class("shape-appearance")
+        row.get_style_context().add_class("floating")
+        self.frame.add(row)
+        self.grip = move_handle("Move text")
+        row.add(self.grip)
+        row.add(self.controls.toolbar)
+        row.show_all()
         self.positions = {}
         for widget in (self.view, self.outline, self.frame):
             widget.set_no_show_all(True)
@@ -113,6 +120,10 @@ class PageTextOverlay:
         if self.board.editing_text:
             event = gesture.get_last_event(gesture.get_current_sequence())
             target = Gtk.get_event_widget(event) if event else None
+            if target is self.grip:
+                self.drag = TextDrag(self.item, self.item.pos, (x, y), "body")
+                gesture.set_state(Gtk.EventSequenceState.CLAIMED)
+                return
             if target in (self.view, self.board, self.outline, self.overlay):
                 radius = 16 if gesture.get_current_sequence() is not None else 7
                 action = edit_frame_action(self.board.text_rect(self.item), x, y, radius)
@@ -124,22 +135,36 @@ class PageTextOverlay:
 
     def update_drag(self, gesture, dx, dy):
         if self.drag and self.board.editing_text:
-            self.item = self.drag.transformed(dx, dy, self.board._geometry())
+            if self.drag.action == "body":
+                self.board.trash.track(self.drag.origin, dx, dy, item=self.drag.item)
+            self.item = self.drag.transformed(dx, dy, self.board._geometry(), preview=True)
             self.reposition()
 
     def end_drag(self, gesture, dx, dy):
         if self.drag:
             self.update_drag(gesture, dx, dy)
+            if self.drag.action == "body" and (target := self.board.trash.drop()):
+                self.cancel_drag()
+                self.finish()
+                item = self.board.selected_text
+                if item:
+                    self.board._selection.select((item,))
+                    target()
+                return
             self.finish_drag()
 
     def finish_drag(self):
         if self.drag:
+            self.board.trash.reset()
+            if self.drag.action == "body":
+                self.item = replace(self.item, pos=self.item.clamp(self.item.pos, self.board._geometry()))
             self.drag = None
             self.controls.apply_box_transform(self.item, self.board._geometry()[2] / self.item.fit_width)
             self.reposition()
 
     def cancel_drag(self, *_):
         if self.drag:
+            self.board.trash.reset()
             self.item = self.drag.item
             self.drag = None
             self.reposition()
@@ -179,15 +204,23 @@ class PageTextOverlay:
         if scale != self.scale:
             self.scale = scale
             self.controls.set_scale(scale)
-        x, y, width, height = self.board.text_rect(self.item)
+        if self.window.mover.active and not self.board.editing_text:
+            x, y, width, height = self.board.selection_rect()
+        else:
+            x, y, width, height = self.board.text_rect(self.item)
         width, height = max(1, ceil(width)), max(1, ceil(height))
         viewport_w = self.overlay.get_allocated_width()
         viewport_h = self.overlay.get_allocated_height()
         visible = x + width >= 0 and y + height >= 0 and x < viewport_w and y < viewport_h
-        self.frame.set_visible(visible)
-        if not visible and not self.board.editing_text:
+        # Unmapping the move grip mid-drag loses the release over the footer.
+        self.frame.set_visible(visible or self.drag is not None)
+        if not visible and self.drag is None and not self.board.editing_text:
             return
-        self.controls.fit_toolbar(min(width, viewport_w))
+        side = toolbar_side(width, (viewport_w, viewport_h))
+        size_buttons(side, self.grip, self.controls.more)
+        self.grip.set_visible(self.board.editing_text)
+        grip_width = self.grip.get_preferred_width()[1] if self.board.editing_text else 0
+        self.controls.fit_toolbar(min(width, viewport_w) - grip_width)
         tool_w = min(viewport_w, self.frame.get_preferred_width().natural_width)
         tool_h = self.frame.get_preferred_height_for_width(max(1, tool_w)).natural_height
         tool_x = max(0, min(round(x), viewport_w - tool_w))
@@ -196,7 +229,7 @@ class PageTextOverlay:
             tool_y = min(y + height + 8, viewport_h - tool_h)
         rects = {
             self.view: (round(x), round(y), width, height),
-            self.frame: (tool_x, max(0, round(tool_y)), max(1, tool_w), max(1, tool_h)),
+            self.frame: (tool_x, max(0, min(viewport_h - tool_h, round(tool_y))), max(1, tool_w), max(1, tool_h)),
         }
         if self.board.editing_text:
             left = max(0, int(x) - 6)

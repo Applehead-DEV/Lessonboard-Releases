@@ -4,9 +4,12 @@ from math import atan2, copysign, cos, degrees, hypot, pi, sin, sqrt, tau
 
 import cairo
 
+from lineitem import line_path
+
 
 SHAPES = {"square": "Square", "circle": "Circle", "equilateral": "Equilateral triangle",
-          "right": "Right triangle"}
+          "right": "Right triangle", "quadrant": "One quadrant", "axes": "Four quadrants"}
+AXES = ("quadrant", "axes")
 ASPECT_RATIOS = {"equilateral": sqrt(3) / 2, "arrow": .5}
 HANDLES = {"nw": (-1, -1), "n": (0, -1), "ne": (1, -1), "e": (1, 0),
            "se": (1, 1), "s": (0, 1), "sw": (-1, 1), "w": (-1, 0)}
@@ -28,19 +31,152 @@ class ShapeItem:
     opacity: float
     angle: float = 0
     key: object = field(default_factory=object)
+    group_id: str | None = field(default=None, kw_only=True)
+    group_clip: tuple | None = field(default=None, kw_only=True)  # Page-relative x, y, width, height.
     flip_x: bool = False
     flip_y: bool = False
     fill: tuple | None = None  # RGBA, independent of the outline.
     outline_style: str = "solid"
+    crop: tuple | None = None  # Visible fractions of the unflipped axes.
+
+    @property
+    def source_box(self):
+        return self.crop or (0., 0., 1., 1.)
+
+    @property
+    def outline_padding(self):
+        # Arrowheads at the L's open ends extend past the shaft centerline.
+        if self.kind == "quadrant":
+            return max(self.line, self.axis_head()) / 2
+        return self.line / 2
+
+    def axis_head(self):
+        # Measure the uncropped axes in page units. Match the 12px line
+        # head on a new 120px, 4px-wide graph and scale both tips uniformly.
+        l, t, r, b = self.source_box
+        short = min(self.width/(r-l), self.height/(b-t))
+        head = max(2*self.line, sqrt(.3 * short * self.line))
+        return min(head, short / (2 if self.kind == "axes" else 1))
+
+    def axis_geometry(self, geo):
+        """Full source in local coordinates relative to the visible center."""
+        l, t, r, b = self.source_box
+        w = self.width*geo[2]/(r-l)
+        h = self.height*geo[2]/(b-t)
+        return -(r+l)*w/2, -(t+b)*h/2, w, h
+
+    def reflect_axes(self, geo, bounds, flip_x, flip_y):
+        """Keep the graph origin fixed, including after a crop or rotation."""
+        if (flip_x, flip_y) == (self.flip_x, self.flip_y):
+            return self
+        x, y, w, h = self.axis_geometry(geo)
+        if self.kind == "axes":
+            x, y = x+w/2, y+h/2
+        else:
+            y += h
+        # Mirror in the graph's own coordinate system before rotating back.
+        dx, dy = rotate(2*x*(flip_x-self.flip_x), 2*y*(flip_y-self.flip_y), self.angle)
+        left, top, width, height = self.rect(geo)
+        pad = self.outline_padding * geo[2]
+
+        def constrain(delta, start, size, low, span):
+            if not delta or size+2*pad > span:
+                return 0
+            return min(low+span-pad-size-start, max(low+pad-start, delta))
+
+        dx = constrain(dx, left, width, bounds[0], bounds[2])
+        dy = constrain(dy, top, height, bounds[1], bounds[3])
+        return replace(self, pos=(self.pos[0]+dx/geo[2], self.pos[1]+dy/geo[3]),
+                       flip_x=flip_x, flip_y=flip_y)
+
+    def crop_edge(self, geo, edge, dx, dy):
+        # Work in the original orientation so cropped axes can be rotated,
+        # mirrored, resized and later expanded from the correct edge.
+        _, _, w, h = self.axis_geometry(geo)
+        sx, sy = HANDLES[edge]
+        dx, dy = rotate(dx, dy, -self.angle)
+        fx, fy = (-1 if self.flip_x else 1), (-1 if self.flip_y else 1)
+        l, t, r, b = self.source_box
+        left, top, right, bottom = l, t, r, b
+        ax, ay = (0., 1.) if self.kind == "quadrant" else (.5, .5)
+        # Always retain at least one shaft to grab.
+        min_w, min_h = min(r-l, 1/w), min(b-t, 1/h)
+        if sx*fx < 0:
+            left = max(0., min(l+dx*fx/w, r-min_w, 1 if t <= ay <= b else ax))
+        elif sx*fx > 0:
+            right = min(1., max(r+dx*fx/w, l+min_w, 0 if t <= ay <= b else ax))
+        elif sy*fy < 0:
+            top = max(0., min(t+dy*fy/h, b-min_h, 1 if l <= ax <= r else ay))
+        elif sy*fy > 0:
+            bottom = min(1., max(b+dy*fy/h, t+min_h, 0 if l <= ax <= r else ay))
+        box = left, top, right, bottom
+        if box == self.source_box:
+            return self
+        x, y = rotate(fx*(left-l+right-r)*w/2, fy*(top-t+bottom-b)*h/2, self.angle)
+        return replace(self, pos=(self.pos[0]+x/geo[2], self.pos[1]+y/geo[3]),
+                       width=(right-left)*w/geo[2], height=(bottom-top)*h/geo[2],
+                       crop=None if box == (0, 0, 1, 1) else box)
+
+    def paint_capture_guide(self, cr, geo):
+        """Show the graph pin limits only on the editable canvas."""
+        w, h = self.width*geo[2], self.height*geo[2]
+        cr.save()
+        cr.translate(*self.center(geo))
+        cr.rotate(self.angle)
+        cr.scale(-1 if self.flip_x else 1, -1 if self.flip_y else 1)
+        cr.set_source_rgba(.44, .52, .60, .50)
+        cr.set_line_width(1)
+        cr.set_dash((3, 4))
+        if self.kind == "quadrant" and not self.crop:
+            cr.move_to(-w/2, -h/2)
+            cr.line_to(w/2, -h/2)
+            cr.line_to(w/2, h/2)
+        else:
+            cr.rectangle(-w/2, -h/2, w, h)
+        cr.stroke()
+        cr.restore()
+
+    def paint_axes(self, cr, geo, show_source):
+        left, top, w, h = self.axis_geometry(geo)
+        weight = self.line*geo[2]
+        head = self.axis_head()*geo[2]
+        both = self.kind == "axes"
+        style = "both" if both else "end"
+        cr.scale(-1 if self.flip_x else 1, -1 if self.flip_y else 1)
+        cr.translate(left, top)
+        if self.crop or show_source:
+            l, t, r, b = self.source_box
+            pad = max(weight, head)
+            # Only cut at cropped sides. The L heads straddle the original edge.
+            x, y = (l*w if l else -pad), (t*h if t else -pad)
+            end_x, end_y = (r*w if r < 1 else w+pad), (b*h if b < 1 else h+pad)
+            if show_source:
+                cr.rectangle(-pad, -pad, w+2*pad, h+2*pad)
+                cr.set_fill_rule(cairo.FILL_RULE_EVEN_ODD)
+            cr.rectangle(x, y, end_x-x, end_y-y)
+            cr.clip()
+            cr.set_fill_rule(cairo.FILL_RULE_WINDING)
+        dotted = self.outline_style == "dotted"
+        cr.translate(0, h/2 if both else h)
+        if not both:
+            # Close the outside corner of the two butt-ended shafts.
+            side = min(weight, w, h)
+            cr.rectangle(-side/2, -side/2, side, side)
+        line_path(cr, w, weight, style, dotted=dotted, head=head)
+        cr.translate(w/2 if both else 0, h/2 if both else 0)
+        cr.rotate(-pi/2)
+        line_path(cr, h, weight, style, dotted=dotted, head=head)
+        cr.set_source_rgba(*self.rgb, self.opacity * (.35 if show_source else 1))
+        cr.fill()
 
     @classmethod
-    def at_point(cls, kind, point, geo, color, line, opacity):
+    def at_point(cls, kind, point, geo, color, line, opacity, fill=None):
         ox, oy, pw, ph = geo
         width = min(120, pw / 4, ph / 4)
         height = width * ASPECT_RATIOS.get(kind, 1)
         cx = max(width / 2, min(point[0] - ox, pw - width / 2))
         cy = max(height / 2, min(point[1] - oy, ph - height / 2))
-        return cls(kind, (cx / pw, cy / ph), width / pw, height / pw, color, line / pw, opacity)
+        return cls(kind, (cx / pw, cy / ph), width / pw, height / pw, color, line / pw, opacity, fill=fill)
 
     def copy_at(self, pos, scale):
         return replace(self, key=object(), pos=pos, width=self.width * scale, height=self.height * scale, line=self.line * scale)
@@ -61,6 +197,21 @@ class ShapeItem:
         lx = -lx if self.flip_x else lx
         ly = -ly if self.flip_y else ly
         u, v = lx/(self.width*geo[2]) + .5, ly/(self.height*geo[2]) + .5
+        if self.kind in AXES:
+            # Leave the graph interior free for selecting plotted points and notes.
+            radius = self.line*geo[2]/2 + 5
+            left, top, w, h = self.axis_geometry(geo)
+            pad = self.outline_padding*geo[2]+5
+            if not (-pad <= u*self.width*geo[2] <= self.width*geo[2]+pad and
+                    -pad <= v*self.height*geo[2] <= self.height*geo[2]+pad):
+                return False
+            x, y = lx-left, ly-top
+            both = self.kind == "axes"
+            size = self.axis_head()*geo[2]
+            def hit(along, across, length):
+                at_head = along >= length-size or (both and along <= size)
+                return abs(across) <= (size/2+5 if at_head else radius)
+            return hit(x, y-(h/2 if both else h), w) or hit(h-y, x-(w/2 if both else 0), h)
         if not (0 <= u <= 1 and 0 <= v <= 1):
             return False
         if self.kind == "circle":
@@ -72,12 +223,16 @@ class ShapeItem:
             return abs(v - .5) <= half_height
         return self.kind != "right" or u <= v
 
-    def paint(self, cr, geo):
+    def paint(self, cr, geo, *, show_source=False):
         cr.save()
         cr.rectangle(*geo)
         cr.clip()
         cr.translate(*self.center(geo))
         cr.rotate(self.angle)
+        if self.kind in AXES:
+            self.paint_axes(cr, geo, show_source)
+            cr.restore()
+            return
         w, h = self.width*geo[2], self.height*geo[2]
         cr.save()
         cr.scale(-w/2 if self.flip_x else w/2, -h/2 if self.flip_y else h/2)

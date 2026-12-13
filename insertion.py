@@ -11,7 +11,7 @@ from gi.repository import Gdk, GdkPixbuf, Gio, GLib, Gtk
 from boardclipboard import BoardClipboard
 from documents import IMAGE_LONG_EDGE, MAX_SOURCE_PIXELS, ImageDocument, PdfDocument, open_document
 from pageitems import ImageItem
-from shortcuts import cancel_on_escape
+from shortcuts import cancel_on_escape, dialog_button
 
 
 def image_surface(pixbuf):
@@ -39,9 +39,9 @@ class PdfPagePicker(Gtk.Dialog):
         self.first = 0
         self.choice = None
         self.job = None
-        self.add_button("Cancel", Gtk.ResponseType.CANCEL)
+        dialog_button(self, "Cancel", Gtk.ResponseType.CANCEL)
         self.connect("key-press-event", cancel_on_escape)
-        self.add_button("Add all as separate pages", Gtk.ResponseType.APPLY)
+        dialog_button(self, "Add all as separate pages", Gtk.ResponseType.APPLY)
         content = self.get_content_area()
         content.set_border_width(10)
         self.grid = Gtk.Grid(column_spacing=6, row_spacing=6)
@@ -51,6 +51,8 @@ class PdfPagePicker(Gtk.Dialog):
         content.add(nav)
         self.previous = Gtk.Button.new_with_label("Previous")
         self.next = Gtk.Button.new_with_label("Next")
+        self.previous.set_tooltip_text("Previous pages")
+        self.next.set_tooltip_text("Next pages")
         self.range = Gtk.Label()
         for child in (self.previous, self.range, self.next):
             nav.add(child)
@@ -82,7 +84,9 @@ class PdfPagePicker(Gtk.Dialog):
             box.add(image)
             box.add(Gtk.Label(label=f"Page {index + 1}"))
             button.add(box)
-            button.get_accessible().set_name(f"Insert page {index + 1}")
+            title = f"Insert page {index + 1}"
+            button.set_tooltip_text(title)
+            button.get_accessible().set_name(title)
             button.connect("clicked", self.pick, index)
             self.grid.attach(button, (index-first) % 3, (index-first) // 3, 1, 1)
             images.append(image)

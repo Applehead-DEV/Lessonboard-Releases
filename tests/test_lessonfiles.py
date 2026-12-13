@@ -58,14 +58,27 @@ class LessonFileTests(unittest.TestCase):
 
     @patch("updates.check", return_value=None)
     def test_manual_update_check(self, check):
-        check.assert_not_called()
-        self.w.files.updates.clicked()
-        def current():
-            return next((d for d in Gtk.Window.list_toplevels() if isinstance(d, Gtk.MessageDialog)
-                         and d.get_property("secondary-text") == "You’re up to date."), None)
-        self.wait(current)
-        check.assert_called_once_with()
-        current().response(Gtk.ResponseType.CANCEL)
+        w = self.w
+        self.assertFalse(w.pages)
+        for widget in (w.actions_button, w.update_button, w.shortcuts_button, w.about_button):
+            self.assertTrue(widget.is_sensitive())
+        for widget in (w.prev_button, w.next_button, w.pages_button, w.undo_button, w.redo_button,
+                       w.clear_button, w.zoom_in_button, w.zoom_out_button, w.fit_button):
+            self.assertFalse(widget.is_sensitive())
+        for version, expected in (("0.2.0-alpha", "No newer public release is available."),
+                                  ("0.2.0", "You’re up to date.")):
+            with self.subTest(version=version), patch("updates.VERSION", version):
+                check.assert_not_called()
+                self.w.actions_button.set_active(True)
+                self.w.update_button.clicked()
+                self.assertFalse(self.w.actions_button.get_active())
+                def current():
+                    return next((d for d in Gtk.Window.list_toplevels() if isinstance(d, Gtk.MessageDialog)
+                                 and d.get_property("secondary-text") == expected), None)
+                self.wait(current)
+                check.assert_called_once_with()
+                current().response(Gtk.ResponseType.CANCEL)
+                check.reset_mock()
 
     def test_escape_cancels_file_dialogs_and_pdf_export(self):
         w = self.w

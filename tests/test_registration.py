@@ -35,6 +35,32 @@ class DesktopRegistrationTests(unittest.TestCase):
                 self.assertIn("application/x-lessonboard",
                               run("gio", "info", "-a", "standard::content-type", path))
 
+    def test_refresh_existing_launcher_icon_only(self):
+        from unittest.mock import patch
+        from register_files import APP_ID, DESKTOP, ICON, desktop_entry, refresh_registered_icon
+
+        with tempfile.TemporaryDirectory() as directory, patch.dict(os.environ, XDG_DATA_HOME=directory):
+            data = Path(directory)
+            launcher = data / "applications" / DESKTOP
+            icon = data / "icons/hicolor/scalable/apps" / ICON.name
+            refresh_registered_icon()
+            self.assertFalse(launcher.exists())
+            self.assertFalse(icon.exists())
+            launcher.parent.mkdir()
+            entry = desktop_entry("/home/teacher/lessonboard.py")
+            self.assertIn(f"Icon={APP_ID}\n", entry)
+            launcher.write_text(entry.replace(f"Icon={APP_ID}", "Icon=x-office-presentation"))
+            refresh_registered_icon()
+            self.assertEqual(launcher.read_text(), entry)
+            self.assertEqual(icon.read_bytes(), ICON.read_bytes())
+            icon.write_bytes(b"outdated")
+            refresh_registered_icon()
+            self.assertEqual(icon.read_bytes(), ICON.read_bytes())
+            custom = entry.replace(f"Icon={APP_ID}", "Icon=my-icon")
+            launcher.write_text(custom)
+            refresh_registered_icon()
+            self.assertEqual(launcher.read_text(), custom)
+
     def test_appimage_launcher_uses_permanent_path_even_with_spaces(self):
         from register_files import desktop_entry
         launcher = desktop_entry('/home/teacher/100% My Apps/Lessonboard.AppImage', packaged=True)

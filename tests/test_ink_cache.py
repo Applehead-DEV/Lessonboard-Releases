@@ -13,6 +13,7 @@ from gi.repository import Gtk
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from canvas import BoardCanvas, Stroke, visible_ink
 from inkfragments import BrushErase
+from pageitems import PageAddition, TableItem
 
 
 @unittest.skipUnless(Gtk.init_check()[0], "requires a GTK display")
@@ -71,6 +72,48 @@ class InkCacheTests(unittest.TestCase):
                 board.refresh_ink(pen)
                 self.assertIs(board._cache, original)
                 self.assert_exact()
+
+    def test_group_drag_reuses_ink_and_matches_full_replay(self):
+        board = self.board
+        selection = board._selection
+        group = "a" * 32
+        table = TableItem((.3, .3), .2, .18, (("A", "B"),), group_id=group)
+        below = Stroke((.2, .5, .6), .02, [(.27, .37), (.42, .55)], .5, group_id=group, end_arrow=True)
+        above = Stroke((.9, .1, .7), .03, [(.36, .52), (.44, .58)], .7, group_id=group)
+        self.strokes.extend([self.far, PageAddition((table,), (below, above), (1, 0, 2)), self.crossing])
+        selection.select([table])
+        x, y, w, h = table.rect(board._geometry())
+
+        def pixels():
+            board._ensure_cache()
+            return [bytes(layer.get_data()) for layer in (board._cache, board._under[table.key])]
+
+        def compare():
+            actual = pixels()
+            board._cache = None
+            self.assertTrue(actual == pixels())
+
+        with patch.object(board, "_view_spec", return_value=(480, 320, 1.375)):
+            for cancel in (True, False):
+                board._ensure_cache()
+                original = board._cache
+                selection.begin(x+w/2, y+h/2, shift=False)
+                self.assertEqual(selection.drag.action, "group")
+                selection.move(20, 12)
+                selection.move(30, 13)  # Two events within a single frame.
+                with patch.object(board, "_paint_ink", wraps=board._paint_ink) as paint:
+                    board._ensure_cache()
+                    self.assertIs(board._cache, original)
+                    self.assertNotIn(self.far, [call.args[2] for call in paint.call_args_list])
+                compare()
+                for dx in (-25, 0, 18):
+                    selection.move(dx, 0)
+                    compare()
+                if cancel:
+                    selection.cancel()
+                else:
+                    selection.end(500, 30)  # Release beyond the page between frames.
+                compare()
 
     def test_unsupported_history_and_resized_view_rebuild_cache(self):
         board = self.board

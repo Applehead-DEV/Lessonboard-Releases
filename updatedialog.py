@@ -4,7 +4,7 @@ from urllib.error import HTTPError, URLError
 
 from gi.repository import GLib, Gtk
 
-from shortcuts import cancel_on_escape
+from shortcuts import cancel_on_escape, dialog_button
 import updates
 
 
@@ -16,7 +16,7 @@ class UpdateDialog:
         self.dialog = Gtk.MessageDialog(transient_for=window, modal=True, destroy_with_parent=True,
                                         text=f"Lessonboard {updates.VERSION}")
         self.dialog.format_secondary_text("Checking for updates…")
-        self.close = self.dialog.add_button("Close", Gtk.ResponseType.CANCEL)
+        self.close = dialog_button(self.dialog, "Close", Gtk.ResponseType.CANCEL)
         self.dialog.connect("key-press-event", cancel_on_escape)
         self.dialog.connect("response", self.respond)
         self.dialog.connect("destroy", self.destroy)
@@ -54,7 +54,9 @@ class UpdateDialog:
         self.release = release
         current = updates.installation()
         if not release:
-            self.dialog.format_secondary_text("You’re up to date.")
+            self.dialog.format_secondary_text(
+                "No newer public release is available." if updates.VERSION.endswith("-alpha")
+                else "You’re up to date.")
         elif current is None:
             self.dialog.format_secondary_text(
                 f"Lessonboard {release.version} is available. Update this source checkout with Git.")
@@ -62,9 +64,9 @@ class UpdateDialog:
             self.dialog.format_secondary_text(
                 f"Version {release.version} is available ({release.size / 2**20:.0f} MiB).\n"
                 "The update takes effect next time you open Lessonboard.\n\n" + release.notes)
-            self.dialog.add_button("Download & Update", Gtk.ResponseType.ACCEPT)
+            dialog_button(self.dialog, "Download & Update", Gtk.ResponseType.ACCEPT)
         if updates.can_restore(current):
-            self.dialog.add_button("Restore Previous Version", Gtk.ResponseType.REJECT)
+            dialog_button(self.dialog, "Restore Previous Version", Gtk.ResponseType.REJECT)
 
     def show_progress(self, fraction):
         if not self.closed and self.busy:

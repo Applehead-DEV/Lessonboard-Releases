@@ -17,6 +17,27 @@ def is_web_url(url):
         return False
 
 
+def open_in_browser(window, url):
+    if not is_web_url(url):
+        return
+    if sys.platform == "win32":
+        # Let the Windows shell use the user's HTTP(S) association.
+        try:
+            os.startfile(url)
+        except (OSError, ValueError):
+            window.message("Couldn’t open the link. Check your default browser in Windows Settings.")
+        return
+
+    def launched(source, result):
+        try:
+            Gio.AppInfo.launch_default_for_uri_finish(result)
+        except GLib.Error:
+            if not window.closed:
+                window.message("Couldn’t open your default browser.")
+
+    Gio.AppInfo.launch_default_for_uri_async(url, None, None, launched)
+
+
 def destination(text):
     text = text.strip()
     if not text:
@@ -46,7 +67,7 @@ class WebBar(Gtk.Box):
                 ("go-previous", "Back", lambda: editor.active.web.back()),
                 ("go-next", "Forward", lambda: editor.active.web.forward()),
                 ("go-home", "Home", lambda: editor.active.load(HOME)),
-                ("view-refresh", "Refresh", self.reload)):
+                ("view-refresh", "Refresh (Ctrl+R)", self.reload)):
             button = Gtk.Button.new_from_icon_name(icon+"-symbolic", Gtk.IconSize.BUTTON)
             button.set_tooltip_text(label)
             button.get_accessible().set_name(label)
@@ -56,6 +77,7 @@ class WebBar(Gtk.Box):
         self.address = Gtk.Entry()
         self.address.set_width_chars(8)
         self.address.set_placeholder_text("Search or enter address")
+        self.address.set_tooltip_text("Search or enter address (Ctrl+L)")
         self.address.get_accessible().set_name("Search or enter address")
         self.address.connect("activate", self.visit)
         self.pack_start(self.address, True, True, 2)
@@ -63,6 +85,7 @@ class WebBar(Gtk.Box):
         self.shield = Gtk.ToggleButton()
         self.shield.set_image(local_icon("shield"))
         self.shield.set_active(editor.window.prefs.block_ads)
+        self.shield.set_tooltip_text("Block ads and trackers")
         self.shield.get_accessible().set_name("Block ads and trackers")
         self.shield.connect("toggled", self.toggle_filters)
         self.extras = Gtk.Box()
@@ -103,25 +126,10 @@ class WebBar(Gtk.Box):
 
     def open_external(self, *_):
         tab = self.editor.active
-        if not tab or not tab.browser or not is_web_url(tab.uri):
+        if not tab or not tab.browser:
             return
 
-        if sys.platform == "win32":
-            # Let the Windows shell use the user's HTTP(S) association.
-            try:
-                os.startfile(tab.uri)
-            except (OSError, ValueError):
-                self.editor.window.message("Couldn’t open the link. Check your default browser in Windows Settings.")
-            return
-
-        def launched(source, result):
-            try:
-                Gio.AppInfo.launch_default_for_uri_finish(result)
-            except GLib.Error:
-                if not self.editor.window.closed:
-                    self.editor.window.message("Couldn’t open your default browser.")
-
-        Gio.AppInfo.launch_default_for_uri_async(tab.uri, None, None, launched)
+        open_in_browser(self.editor.window, tab.uri)
 
     def visit(self, entry):
         url = destination(entry.get_text())
@@ -147,8 +155,8 @@ class WebBar(Gtk.Box):
             unavailable = filters.ready and not filters.available
             self.shield.set_sensitive(not unavailable)
             self.shield.set_tooltip_text("Ad blocking unavailable" if unavailable else
-                                         "Turn off ad blocking for browser blocks" if self.shield.get_active()
-                                         else "Turn on ad blocking for browser blocks")
+                                         "Disable ad blocking" if self.shield.get_active()
+                                         else "Enable ad blocking")
             self.progress(tab)
             back, forward = tab.web.history()
             self.back.set_sensitive(back)

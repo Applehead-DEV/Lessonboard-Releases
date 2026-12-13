@@ -1,4 +1,5 @@
 """Editable selection snapshots and standard clipboard formats for other apps."""
+from collections import defaultdict
 from dataclasses import replace
 from math import ceil
 from uuid import uuid4
@@ -6,7 +7,7 @@ from uuid import uuid4
 import cairo
 from gi.repository import Gdk, Gtk
 
-from pageitems import CodeItem, ImageItem, WebItem
+from pageitems import CodeItem, ImageItem, WebItem, clip_group
 from selection import Transform, TransformPlan
 from textlayer import TextItem
 
@@ -61,29 +62,40 @@ class SelectionSnapshot:
         return self._insert(board, Transform(dx=dx / pw, dy=dy / ph))
 
     def _insert(self, board, transform):
+        # Copies share membership with each other, never with earlier pastes.
+        groups = defaultdict(lambda: uuid4().hex, {None: None})
+
         def copy_stroke(stroke):
             cuts = tuple(copy_stroke(cut) for cut in stroke.cuts)
-            return replace(transform.stroke(stroke, cuts), brush_aspect=stroke.brush_aspect)
+            return replace(transform.stroke(stroke, cuts), brush_aspect=stroke.brush_aspect,
+                           group_id=groups[stroke.group_id])
 
         items = []
         for item in self.items:
             pos = transform.point(item.pos)
             if isinstance(item, WebItem) and self.duplicate_web:
-                items.append(replace(self.duplicate_web(item), pos=pos))
+                copy = replace(self.duplicate_web(item), pos=pos)
             else:
-                items.append(item.copy_at(pos, transform.scale_x))
+                copy = item.copy_at(pos, transform.scale_x)
+            if item.group_id is not None:
+                copy = replace(copy, group_id=groups[item.group_id],
+                               group_clip=transform.group_clip(item.group_clip))
+            items.append(copy)
         board.insert_items(items, [copy_stroke(stroke) for stroke in self.ink], self.order)
         return items
 
     def image(self, board):
         if (len(self.items) == 1 and isinstance(self.items[0], ImageItem)
-                and self.items[0].stretch_y == 1 and not self.ink):
+                and self.items[0].stretch_y == 1 and not self.items[0].group_clip and not self.ink):
             item = self.items[0]
             left, top, right, bottom = item.source_box
-            return Gdk.pixbuf_get_from_surface(item.surface, left, top, right - left, bottom - top)
+            pixels = Gdk.pixbuf_get_from_surface(item.surface, left, top, right - left, bottom - top)
+            if item.flip_x:
+                pixels = pixels.flip(True)
+            return pixels.flip(False) if item.flip_y else pixels
         x, y, width, height = self.rect
         # Include shape outlines, whose centerlines define their selection bounds.
-        pad = max((item.line * self.geometry[2] / 2 for item in self.items if hasattr(item, "line")), default=0) + 2
+        pad = max((getattr(item, "outline_padding", item.line/2) * self.geometry[2] for item in self.items if hasattr(item, "line")), default=0) + 2
         width, height = width + 2 * pad, height + 2 * pad
         scale = min(1, 2048 / max(1, width, height))
         surface = cairo.ImageSurface(cairo.FORMAT_ARGB32, max(1, ceil(width * scale)), max(1, ceil(height * scale)))
@@ -93,7 +105,10 @@ class SelectionSnapshot:
         objects = self.items + self.ink
         for i in self.order or range(len(objects)):
             if i < len(self.items):
+                cr.save()
+                clip_group(cr, objects[i], self.geometry)
                 objects[i].paint(cr, self.geometry)
+                cr.restore()
             else:
                 board._paint_ink(cr, self.geometry, objects[i])
         return Gdk.pixbuf_get_from_surface(surface, 0, 0, surface.get_width(), surface.get_height())
@@ -118,7 +133,8 @@ class BoardClipboard:
         Gtk.selection_clear_targets(self.owner, selection)
         Gtk.selection_add_target(self.owner, selection, self.target, 0)
         Gtk.selection_add_target(self.owner, selection, Gdk.Atom.intern("image/png", False), 1)
-        if len(snapshot.items) == 1 and isinstance(snapshot.items[0], (TextItem, CodeItem)) and not snapshot.ink:
+        if (len(snapshot.items) == 1 and isinstance(snapshot.items[0], (TextItem, CodeItem))
+                and not snapshot.items[0].group_clip and not snapshot.ink):
             for name in ("UTF8_STRING", "text/plain;charset=utf-8", "text/plain"):
                 Gtk.selection_add_target(self.owner, selection, Gdk.Atom.intern(name, False), 2)
         return True

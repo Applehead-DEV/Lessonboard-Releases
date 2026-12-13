@@ -1,15 +1,5 @@
-# Code signing policy
+# Windows code signing
 
-**Lessonboard 0.1.0 Preview is unsigned.** Lessonboard has submitted an application to [SignPath Foundation](https://signpath.org/) for free Windows code signing. Approval is pending. Published SHA-256 checksums help detect corrupted files but do not identify the publisher.
+Lessonboard 0.2.0 is unsigned. Windows may show a SmartScreen warning.
 
-## Proposed signing process
-
-The individual maintainer, [Applehead-DEV](https://github.com/Applehead-DEV), is responsible for committing changes, reviewing contributions and manually approving signing requests. Each reviewer and approver must use multi-factor authentication for GitHub and SignPath.
-
-The initial request covers only the Windows launcher (`Lessonboard.exe`). GitHub Actions must build it from the published source and build scripts. The separate browser library (`lessonweb.dll`) links Microsoft’s WebView2 loader and is outside the proposed signing scope. Third-party binaries must retain their own signatures and licenses. Each release requires a separate approval.
-
-If the application is approved, releases signed through this program will carry the following attribution.
-
-> Free code signing provided by [SignPath.io](https://about.signpath.io/), certificate by [SignPath Foundation](https://signpath.org/)
-
-See the [privacy policy](PRIVACY.md) and [removal guide](REMOVE.md).
+Download from [GitHub Releases](https://github.com/Applehead-DEV/Lessonboard-Releases/releases/tag/v0.2.0). [SHA-256 checksums](https://github.com/Applehead-DEV/Lessonboard-Releases/releases/download/v0.2.0/SHA256SUMS) verify file integrity. They cannot confirm the publisher’s identity.

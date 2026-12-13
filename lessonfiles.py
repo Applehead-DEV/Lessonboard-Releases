@@ -8,10 +8,10 @@ from uuid import uuid4
 
 from gi.repository import GLib, Gtk
 
-from canvas import layer_order, visible_ink, visible_page_items
+from canvas import Park, layer_order, parked_groups, visible_ink, visible_page_items
 from pageitems import ItemChange, PageAddition, WebItem
 from pdfexport import iter_pdf
-from shortcuts import cancel_on_escape
+from shortcuts import cancel_on_escape, dialog_button
 
 
 SUFFIX = ".lb"
@@ -23,15 +23,25 @@ def lesson_snapshot(window, *, editable=True, images=None):
     """Freeze current contents without undo history, even during typing."""
     if images is not None:
         images.begin()
+
+    def freeze(items):
+        if images is not None:
+            return tuple(images.freeze(obj) for obj in items)
+        return tuple(obj.still() if isinstance(obj, WebItem) else obj for obj in items)
+
     pages = []
     for index, page in enumerate(window.pages):
         ops = tuple(page.strokes)
         if index == window.index:
             text, code = window.text_overlay, window.code_editor
             if window.board.editing_text:
-                item = text.item if text.item.text.strip() else None
+                drag = getattr(text, "drag", None)
+                draft = drag.item if drag and drag.action == "body" else text.item
+                item = draft if draft.text.strip() else None
                 if item or text.original:
                     ops += (ItemChange(text.original, item),)
+            if getattr(window, "tables", None) and window.tables.item:
+                ops += (ItemChange(window.tables.item, window.tables.draft()),)
             if code.active:
                 value = code.buffer.get_text(*code.buffer.get_bounds(), True)
                 item = replace(code.draft, text=value, width=code.width)
@@ -43,11 +53,10 @@ def lesson_snapshot(window, *, editable=True, images=None):
             ink = tuple(visible_ink(ops))
             # Resolve the stack before web snapshots get fresh object identities.
             order = layer_order(ops, items, ink)
-            if images is not None:
-                items = tuple(images.freeze(obj) for obj in items)
-            else:
-                items = tuple(obj.still() if isinstance(obj, WebItem) else obj for obj in items)
-            ops = (PageAddition(items, ink, order),)
+            parked = tuple(Park(frozenset(), group.edge, group.fraction,
+                                replace(group.content, items=freeze(group.content.items)))
+                           for group in parked_groups(ops))
+            ops = (PageAddition(freeze(items), ink, order), *parked)
         pages.append((page.document, page.number, ops, page.code_positions.copy()))
     return pages
 
@@ -69,10 +78,11 @@ class LessonFiles:
     def menu(self):
         control = Gtk.MenuButton()
         control.set_image(Gtk.Image.new_from_icon_name("document-save-symbolic", Gtk.IconSize.BUTTON))
-        control.set_tooltip_text("Lesson files")
-        control.get_accessible().set_name("Lesson files")
+        control.set_tooltip_text("File")
+        control.get_accessible().set_name("File")
         popup = Gtk.Popover.new(control)
-        box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, margin=5)
+        box = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, margin=3)
+        box.get_style_context().add_class("lesson-files")
         popup.add(box)
         for action in ("open_project", "save", "save_as", "export_pdf", "recover"):
             row = Gtk.Button()
@@ -80,28 +90,18 @@ class LessonFiles:
             row.connect("clicked", lambda _, name=action: self.run(name))
             box.add(row)
             self.rows[action] = row
-        box.add(Gtk.Separator())
         if os.environ.get("LESSONBOARD_APPIMAGE"):
+            box.add(Gtk.Separator())
             register = Gtk.Button(label="Add to Applications")
             register.set_relief(Gtk.ReliefStyle.NONE)
             register.get_child().set_xalign(0)
-            register.set_tooltip_text("Add a launcher and open .lb projects with this AppImage")
+            register.set_tooltip_text("Add to Applications")
             register.connect("clicked", self.register_app)
             box.add(register)
-        self.updates = Gtk.Button(label="Check for Updates")
-        self.updates.set_relief(Gtk.ReliefStyle.NONE)
-        self.updates.get_child().set_xalign(0)
-        self.updates.connect("clicked", self.check_updates)
-        box.add(self.updates)
         box.show_all()
         control.set_popover(popup)
         self.control = control
         return control
-
-    def check_updates(self, button):
-        from updatedialog import UpdateDialog
-        self.control.set_active(False)
-        UpdateDialog(self.window, button)
 
     def register_app(self, button):
         from register_files import register
@@ -130,6 +130,7 @@ class LessonFiles:
         from shortcuts import COMMANDS
         for action, row in self.rows.items():
             row.set_label(self.window.shortcut_hint(action, COMMANDS[action][0]))
+            row.set_tooltip_text(row.get_label())
             row.get_child().set_xalign(0)
 
     def changed(self):
@@ -257,8 +258,8 @@ class LessonFiles:
             action=Gtk.FileChooserAction.OPEN if opening else Gtk.FileChooserAction.SAVE)
         w.chooser = dialog
         dialog.connect("key-press-event", cancel_on_escape)
-        dialog.add_buttons("Cancel", Gtk.ResponseType.CANCEL,
-                           "Open" if opening else "Save", Gtk.ResponseType.ACCEPT)
+        dialog_button(dialog, "Cancel", Gtk.ResponseType.CANCEL)
+        dialog_button(dialog, "Open" if opening else "Save", Gtk.ResponseType.ACCEPT)
         dialog.set_default_response(Gtk.ResponseType.ACCEPT)
         if action == "recover":
             dialog.set_current_folder(str(self.directory))
@@ -300,7 +301,16 @@ class LessonFiles:
                 else:
                     self.start(path, pdf=action == "export_pdf")
         dialog.connect("response", respond)
+        self.show_chooser(dialog)
+
+    def show_chooser(self, dialog):
+        # GTK applies its own screen-sized default when the chooser is shown.
+        # Shrink only oversized windows and respect GTK's native minimum size.
         dialog.show()
+        width, height = dialog.get_size()
+        limit_w, limit_h = self.window.get_size()
+        if width > limit_w or height > limit_h:
+            dialog.resize(min(width, max(1, limit_w-24)), min(height, max(1, limit_h-48)))
 
     def open(self, path):
         from projectfile import load_project
@@ -343,7 +353,7 @@ class LessonFiles:
         label = Gtk.Label(label="Preparing lesson…", margin=18)
         self.progress.get_content_area().add(label)
         if pdf:
-            self.progress.add_button("Cancel", Gtk.ResponseType.CANCEL)
+            dialog_button(self.progress, "Cancel", Gtk.ResponseType.CANCEL)
             self.progress.connect("key-press-event", cancel_on_escape)
             self.progress.connect("response", lambda *_: self.finish("Export canceled."))
         else:
@@ -399,8 +409,8 @@ class LessonFiles:
                 destroy_with_parent=True, message_type=Gtk.MessageType.WARNING,
                 text="Couldn’t save a recovery copy.")
             dialog.format_secondary_text(message)
-            dialog.add_buttons("Close without saving", Gtk.ResponseType.REJECT,
-                               "Keep working", Gtk.ResponseType.CANCEL)
+            dialog_button(dialog, "Close without saving", Gtk.ResponseType.REJECT)
+            dialog_button(dialog, "Keep working", Gtk.ResponseType.CANCEL)
             dialog.set_default_response(Gtk.ResponseType.CANCEL)
             def decide(prompt, response):
                 prompt.destroy()

@@ -333,6 +333,13 @@ class CodeEditor:
                     adjustment.set_value(adjustment.get_value() + shift)
         return GLib.SOURCE_REMOVE
 
+    def move_from(self, original, dx, dy):
+        geometry = self.board._geometry()
+        pos = (original.pos[0] + dx/geometry[2], original.pos[1] + dy/geometry[3])
+        pos = original.clamp(pos, geometry)
+        self.draft = original if pos == original.pos else replace(original, pos=pos)
+        self.reposition()
+
     def reposition(self):
         if not self.active or self.window.closed or self.board._page is None:
             return
@@ -393,7 +400,7 @@ class CodeEditor:
         self.caret_idle = self.resize_idle = self.restore_syntax = 0
 
     def checkpoint(self):
-        """Record edits before a pin so board Undo removes only the image."""
+        """Record pending edits separately from a subsequent pin or move."""
         text = self.buffer.get_text(*self.buffer.get_bounds(), True)
         if self.new or self.draft is not self.original or text != self.original.text:
             before = None if self.new else self.original

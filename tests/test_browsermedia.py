@@ -56,6 +56,16 @@ class BrowserMediaTests(unittest.TestCase):
                     (plugins / file.name).touch()
                 self.assertIsNone(configure_media())
                 self.assertFalse(os.environ)
+                for name in ("libavformat.so.61", "libavfilter.so.10", "libavutil.so.59"):
+                    (plugins.parent / name).touch()
+                self.assertIsNone(configure_media())
+                (plugins.parent / "libavcodec.so.61").touch()
+                self.assertEqual(configure_media(), media)
+                self.assertEqual(os.environ["GST_PLUGIN_SYSTEM_PATH_1_0"].split(os.pathsep)[-1],
+                                 str(media.parent / "bridge"))
+                os.environ.clear()
+                (plugins / "libgstlibav.so").touch()
+                self.assertIsNone(configure_media())
 
     def test_honor_explicit_plugin_overrides(self):
         with patch.dict(os.environ, {"GST_PLUGIN_SYSTEM_PATH_1_0": ""}):

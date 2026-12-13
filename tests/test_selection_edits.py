@@ -192,11 +192,13 @@ class SelectionEditTests(unittest.TestCase):
         w, board = self.window, self.board
         with (TemporaryDirectory() as folder, patch.dict("os.environ", XDG_CONFIG_HOME=folder),
               patch.object(w, "queue_preference_save"), patch.object(w.prefs, "path", Preferences().path)):
-            w.set_line_color("")
+            w.set_line_color("#3478ca")
+            w.select_tool("pen")
             pen = board._color, board._opacity
             w.line_button.set_active(True)
             w.line_color.clicked()
-            self.assertEqual(w.color_dialog.get_title(), "Stroke color")
+            self.assertEqual(w.line_color.get_label(), "Color")
+            self.assertEqual(w.color_dialog.get_title(), "Color")
             w.color_dialog.chooser.set_rgba(Gdk.RGBA(.2, .4, .6, .6))
             w.color_dialog.response(Gtk.ResponseType.OK)
             w.prefs.save()
@@ -209,11 +211,11 @@ class SelectionEditTests(unittest.TestCase):
                 self.assertEqual((line.style, line.rgb, line.opacity), (style, (.2, .4, .6), .6))
             w.select_tool("pen")
             self.assertEqual((board._color, board._opacity), pen)
+            w.change_color(w.prefs.color_slot, Gdk.RGBA(1, 0, 0, .4))
             w.select_tool("line")
-            w.use_pen_color.clicked()
-            self.assertEqual((board._color, board._opacity), pen)
+            self.assertEqual((board._color, board._opacity), ((.2, .4, .6), .6))
             w.prefs.save()
-            self.assertEqual(Preferences().line_color, "")
+            self.assertEqual(Preferences().line_color, "#33669999")
 
     def test_stroke_color_selection_history_and_project(self):
         from tempfile import TemporaryDirectory
@@ -289,7 +291,7 @@ class SelectionEditTests(unittest.TestCase):
 
     def test_outline_menu_updates_shape_and_undo(self):
         self.board.insert_items([self.shape])
-        menu = self.window.shape_appearance.get_children()[-1]
+        menu = self.window.width_button
         menu.set_active(True)
         self.assertTrue(menu.get_image().get_visible())
         spin, pattern = menu.get_popover().get_child().get_children()

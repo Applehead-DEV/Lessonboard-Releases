@@ -1,8 +1,40 @@
 """Editable straight segment with arrowheads measured in stroke widths."""
 from dataclasses import dataclass, field, replace
-from math import atan2, cos, hypot, inf, pi, sin, sqrt, tau
+from math import atan2, ceil, cos, hypot, inf, pi, sin, sqrt, tau
 
 STYLES = {"plain": "Plain line", "end": "Arrow", "both": "Double arrow"}
+
+
+def head_size(length, width, style):
+    return min(3 * width, length / (2 if style == "both" else 1))
+
+
+def line_path(cr, length, width, style, *, dotted=False, head=None):
+    """Append a shaft and its heads in uniform coordinates, pointing right."""
+    if head is None:
+        head = head_size(length, width, style)
+    start = head if style == "both" else 0
+    end = length-head if style != "plain" else length
+    # One filled silhouette keeps translucent joins the same opacity as the shaft.
+    half = min(width/2, head/2) if style != "plain" else width/2
+    if dotted and end-start > width:
+        # Bound the work for subpixel strokes on very large pages.
+        dash = max(width, (end-start)/5000)
+        for i in range(ceil((end-start)/(5*dash))):
+            x = start+i*5*dash
+            cr.rectangle(x, -half, min(3*dash, end-x), 2*half)
+        half = 0
+    cr.move_to(start, -half)
+    cr.line_to(end, -half)
+    if style != "plain":
+        for point in ((end, -head/2), (length, 0), (end, head/2)):
+            cr.line_to(*point)
+    cr.line_to(end, half)
+    cr.line_to(start, half)
+    if style == "both":
+        for point in ((start, head/2), (0, 0), (start, -head/2)):
+            cr.line_to(*point)
+    cr.close_path()
 
 
 def _swept_interval(a, b, radius, half=0):
@@ -57,6 +89,8 @@ class LineItem:
     opacity: float
     style: str
     key: object = field(default_factory=object)
+    group_id: str | None = field(default=None, kw_only=True)
+    group_clip: tuple | None = field(default=None, kw_only=True)  # Page-relative x, y, width, height.
 
     def copy_at(self, pos, scale):
         return replace(self, pos=pos, vector=tuple(v * scale for v in self.vector),
@@ -90,7 +124,7 @@ class LineItem:
         dx, dy = self.vector
         length = hypot(dx, dy) * geo[2]
         width = self.line * geo[2]
-        head = min(4 * width, length / (2 if self.style == "both" else 1))
+        head = head_size(length, width, self.style)
         return length, width, head
 
     def rect(self, geo):
@@ -179,7 +213,7 @@ class LineItem:
         return tuple(pieces)
 
     def paint(self, cr, geo):
-        length, width, head = self.dimensions(geo)
+        length, width, _ = self.dimensions(geo)
         if not length:
             return
         cr.save()
@@ -188,21 +222,7 @@ class LineItem:
         cr.clip()
         cr.translate(*self.endpoints(geo)[0])
         cr.rotate(atan2(self.vector[1], self.vector[0]))
-        start = head if self.style == "both" else 0
-        end = length-head if self.style != "plain" else length
-        # One filled silhouette keeps translucent joins the same opacity as the shaft.
-        half = min(width/2, head/2) if self.style != "plain" else width/2
-        cr.move_to(start, -half)
-        cr.line_to(end, -half)
-        if self.style != "plain":
-            for point in ((end, -head/2), (length, 0), (end, head/2)):
-                cr.line_to(*point)
-        cr.line_to(end, half)
-        cr.line_to(start, half)
-        if self.style == "both":
-            for point in ((start, head/2), (0, 0), (start, -head/2)):
-                cr.line_to(*point)
-        cr.close_path()
+        line_path(cr, length, width, self.style)
         cr.set_source_rgba(*self.rgb, self.opacity)
         cr.fill()
         cr.restore()

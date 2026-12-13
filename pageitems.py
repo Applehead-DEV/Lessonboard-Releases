@@ -7,6 +7,15 @@ from textlayer import TextItem
 from codeitem import CodeItem
 from lineitem import LineItem
 from shapes import ShapeItem
+from tableitem import TableItem
+from imagecrop import clip_rect
+
+
+def clip_group(cr, item, geometry):
+    """Intersect the current drawing area with the group's reversible crop."""
+    if item.group_clip:
+        cr.rectangle(*clip_rect(item.group_clip, geometry))
+        cr.clip()
 
 
 @dataclass(frozen=True, eq=False)
@@ -15,10 +24,30 @@ class ImageItem:
     pos: tuple
     width: float  # Fraction of the page width.
     key: object = field(default_factory=object)
+    group_id: str | None = field(default=None, kw_only=True)
+    group_clip: tuple | None = field(default=None, kw_only=True)  # Page-relative x, y, width, height.
     crop: tuple | None = None  # Left, top, right, bottom in original image pixels.
 
     # Relative vertical scale keeps the original pixels and crop intact.
     stretch_y: float = field(default=1, kw_only=True)
+    flip_x: bool = field(default=False, kw_only=True)
+    flip_y: bool = field(default=False, kw_only=True)
+
+    def oriented_box(self, box):
+        """Map either way between displayed and original pixel coordinates."""
+        l, t, r, b = box
+        if self.flip_x:
+            w = self.surface.get_width()
+            l, r = w-r, w-l
+        if self.flip_y:
+            h = self.surface.get_height()
+            t, b = h-b, h-t
+        return l, t, r, b
+
+    def orient(self, cr, width, height):
+        if self.flip_x or self.flip_y:
+            cr.translate(width if self.flip_x else 0, height if self.flip_y else 0)
+            cr.scale(-1 if self.flip_x else 1, -1 if self.flip_y else 1)
 
     def copy_at(self, pos, scale):
         return replace(self, key=object(), pos=pos, width=self.width * scale)
@@ -71,6 +100,7 @@ class ImageItem:
         cr.clip()
         left, top, right, bottom = self.source_box
         cr.translate(x, y)
+        self.orient(cr, width, height)
         cr.scale(width / (right - left), height / (bottom - top))
         cr.set_source_surface(self.surface, -left, -top)
         cr.paint_with_alpha(.35 if show_source else 1)
@@ -150,7 +180,7 @@ class WebItem(ImageItem):
             l, t, r, b = self.crop
             left, top = min(width-1, round(l*width/sw)), min(height-1, round(t*height/sh))
             crop = left, top, max(left+1, round(r*width/sw)), max(top+1, round(b*height/sh))
-        return ImageItem(surface, self.pos, self.width, crop=crop)
+        return ImageItem(surface, self.pos, self.width, crop=crop, group_id=self.group_id, group_clip=self.group_clip)
 
 
 class CalculatorItem(WebItem):
@@ -160,8 +190,8 @@ class CalculatorItem(WebItem):
 
 @dataclass(frozen=True)
 class ItemChange:
-    before: TextItem | ImageItem | ShapeItem | LineItem | CodeItem | None
-    after: TextItem | ImageItem | ShapeItem | LineItem | CodeItem | None
+    before: TableItem | TextItem | ImageItem | ShapeItem | LineItem | CodeItem | None
+    after: TableItem | TextItem | ImageItem | ShapeItem | LineItem | CodeItem | None
 
 
 @dataclass(frozen=True)

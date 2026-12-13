@@ -7,7 +7,7 @@ from textlayer import handle_at
 MARGIN = 7
 
 
-def transformed(item, geometry, action, dx, dy):
+def transformed(item, geometry, action, dx, dy, *, preview=False):
     """Always transform from the press position, so reversing a drag is lossless."""
     ox, oy, pw, ph = geometry
     x, y, w, h = item.rect(geometry)
@@ -23,6 +23,8 @@ def transformed(item, geometry, action, dx, dy):
         return replace(item, layout_width=item.layout_width * factor,
                        layout_height=item.layout_height * factor)
     if action == "move":
+        if preview:
+            return replace(item, pos=(item.pos[0]+dx/pw, item.pos[1]+dy/ph))
         return replace(item, pos=(clamp(item.pos[0]+dx/pw, 0, max(0, 1-w/pw)),
                                   clamp(item.pos[1]+dy/ph, 0, max(0, 1-h/ph))))
 

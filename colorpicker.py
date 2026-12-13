@@ -3,6 +3,7 @@ import os
 import shutil
 import sys
 
+import cairo
 import gi
 
 gi.require_version("Gtk", "3.0")
@@ -20,12 +21,53 @@ def icon_button(icon, name):
 def draw_swatch(widget, cr, color):
     width, height = widget.get_allocated_width(), widget.get_allocated_height()
     side = min(width, height) - 1
-    cr.rectangle((width - side) / 2, (height - side) / 2, side, side)
+    left, top = (width-side)/2, (height-side)/2
+    cr.rectangle(left, top, side, side)
+    if color.alpha < 1:
+        cr.save()
+        cr.clip_preserve()
+        cr.set_source_rgb(.95, .95, .95)
+        cr.paint()
+        cr.new_path()
+        for row in range(4):
+            for col in range(row % 2, 4, 2):
+                cr.rectangle(left + col*side/4, top + row*side/4, side/4, side/4)
+        cr.set_source_rgb(.62, .62, .62)
+        cr.fill()
+        cr.restore()
+        cr.rectangle(left, top, side, side)
     Gdk.cairo_set_source_rgba(cr, color)
     cr.fill_preserve()
     cr.set_source_rgba(0.52, 0.55, 0.60, 0.8)
     cr.set_line_width(1)
     cr.stroke()
+
+
+def swatch_chip(read, *, outline=False):
+    """A live, fixed-size sample on every object toolbar."""
+    chip = Gtk.DrawingArea(width_request=18, height_request=18,
+                           halign=Gtk.Align.CENTER, valign=Gtk.Align.CENTER)
+
+    def draw(widget, cr):
+        color = read()
+        if color is None:
+            return
+        cr.save()
+        if outline:
+            cr.rectangle(0, 0, 18, 18)
+            cr.rectangle(5, 5, 8, 8)
+            cr.set_fill_rule(cairo.FILL_RULE_EVEN_ODD)
+            cr.clip()
+        draw_swatch(widget, cr, color)
+        cr.restore()
+        if outline:
+            cr.rectangle(4.5, 4.5, 9, 9)
+            cr.set_source_rgb(.52, .55, .60)
+            cr.set_line_width(1)
+            cr.stroke()
+
+    chip.connect("draw", draw)
+    return chip
 
 
 def color_hex(color):
@@ -62,16 +104,22 @@ def fixed_color_buttons(select, palette=()):
     return buttons
 
 
-def native_eyedropper(widget):
-    """GTK includes its own picker on desktops with a supported color service."""
-    if isinstance(widget, Gtk.Button) and Gtk.Buildable.get_name(widget) == "picker_button":
-        return widget if widget.get_visible() else None
-    if isinstance(widget, Gtk.Container):
-        for child in widget.get_children():
-            picker = native_eyedropper(child)
-            if picker is not None:
-                return picker
-    return None
+def configure_editor(chooser):
+    """Label GTK's embedded color controls and find its optional screen picker."""
+    hints = {"picker_button": "Pick from screen", "sv_plane": "Saturation and brightness",
+             "a_slider": "Opacity", "h_slider": "Hue", "entry": "Color code", "swatch": "Preview"}
+    pending = [chooser]
+    picker = None
+    while pending:
+        widget = pending.pop()
+        name = Gtk.Buildable.get_name(widget)
+        if name in hints:
+            widget.set_tooltip_text(hints[name])
+        if name == "picker_button" and isinstance(widget, Gtk.Button) and widget.get_visible():
+            picker = widget
+        if isinstance(widget, Gtk.Container):
+            pending.extend(widget.get_children())
+    return picker
 
 
 def screen_pixel(event):
@@ -109,7 +157,7 @@ def screen_pixel(event):
 
 
 class RGBDialog(Gtk.Dialog):
-    def __init__(self, parent, initial, on_accept):
+    def __init__(self, parent, initial, on_accept, *, alpha=True):
         super().__init__(title="Pen color", transient_for=parent,
                          modal=True, destroy_with_parent=True)
         cancel = icon_button("window-close-symbolic", "Cancel")
@@ -130,7 +178,7 @@ class RGBDialog(Gtk.Dialog):
         content.set_border_width(8)
         self.chooser = Gtk.ColorChooserWidget()
         self.chooser.set_property("show-editor", True)
-        self.chooser.set_use_alpha(True)
+        self.chooser.set_use_alpha(alpha)
         self.chooser.set_rgba(initial)
         content.pack_start(self.chooser, True, True, 0)
 
@@ -141,13 +189,14 @@ class RGBDialog(Gtk.Dialog):
             spin = Gtk.SpinButton.new_with_range(0, 255, 1)
             spin.set_numeric(True)
             spin.set_width_chars(3)
+            spin.set_tooltip_text(name)
             spin.get_accessible().set_name(name)
             spin.connect("value-changed", self._from_channels)
             row.pack_start(Gtk.Label(label=name[0]), False, False, 0)
             row.pack_start(spin, False, False, 0)
             self.channels.append(spin)
 
-        self.eyedropper = native_eyedropper(self.chooser)
+        self.eyedropper = configure_editor(self.chooser)
         if self.eyedropper is None:
             self.eyedropper = icon_button("color-select-symbolic", "Pick from screen")
             self.eyedropper.set_halign(Gtk.Align.CENTER)
@@ -164,9 +213,22 @@ class RGBDialog(Gtk.Dialog):
         content.pack_start(presets, False, False, 0)
         self.chooser.connect("notify::rgba", self._from_chooser)
         self._from_chooser()
+        self.add_events(Gdk.EventMask.BUTTON_PRESS_MASK | Gdk.EventMask.TOUCH_MASK)
+        self.connect("event", self._outside_press)
         self.connect("key-press-event", self._dialog_key)
         self.connect("response", self._response, on_accept)
         self.connect("destroy", self._destroyed)
+
+    def _outside_press(self, dialog, event):
+        # GTK routes presses on the blocked parent to its modal dialog. Check
+        # their original destination so an eyedropper or editor popup stays usable.
+        if event.type not in (Gdk.EventType.BUTTON_PRESS, Gdk.EventType.TOUCH_BEGIN):
+            return False
+        target = Gtk.get_event_widget(event)
+        if self.get_mapped() and target and target.get_toplevel() is self.get_transient_for():
+            self.response(Gtk.ResponseType.CANCEL)
+            return True
+        return False
 
     def _pick_rgb(self, color):
         self.chooser.set_rgba(Gdk.RGBA(color.red, color.green, color.blue, self.chooser.get_rgba().alpha))
@@ -337,7 +399,17 @@ class RGBDialog(Gtk.Dialog):
             self._finish_pick(error=None if cancelled else "The desktop could not pick a screen color.")
 
 
-def choose_color(parent, initial, on_accept):
-    dialog = RGBDialog(parent, initial, on_accept)
+def choose_color(parent, initial, on_accept, *, alpha=True):
+    dialog = RGBDialog(parent, initial, on_accept, alpha=alpha)
     dialog.show_all()
     return dialog
+
+
+def add_theme_reset(dialog, callback, sensitive=True):
+    """Clear the custom color so the selection follows light and dark mode."""
+    reset = Gtk.Button(label="Reset to theme", height_request=36)
+    reset.set_tooltip_text("Match theme")
+    reset.set_sensitive(sensitive)
+    reset.connect("clicked", lambda *_: callback())
+    dialog.add_action_widget(reset, Gtk.ResponseType.CANCEL)
+    reset.show()

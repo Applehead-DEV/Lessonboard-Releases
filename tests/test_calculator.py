@@ -139,6 +139,50 @@ class CalculatorTests(unittest.TestCase):
         self.addCleanup(self.w.destroy)
         self.w.add_blank_page()
 
+    def test_browser_and_desmos_toolbars_scale_text_and_keep_hints(self):
+        import time
+        ed, board = self.w.calculator, self.w.board
+        ed._make_controls()
+        board._size = lambda: (1200, 750)
+        ed.item = WebItem.centered(board._geometry(), board._size())
+        board.calculator_frame = CalculatorFrame(board, ed.item)
+        ed.active = Mock(browser=True, version="georgia")
+        ed.version.set_active_id("georgia")
+        address = ed.webbar.address
+        address.set_text("https://example.org/")
+        self.assertIn("Ctrl+L", address.get_tooltip_text())
+        for widget in (ed.grip, *ed.zoom_tools, ed.pin_button, ed.version, ed.more,
+                       *ed.webbar.navigation, *ed.webbar.extras):
+            self.assertTrue(widget.get_tooltip_text())
+
+        def size(field, width):
+            ed._adapt_controls(width)
+            # Let GTK's entry font transition finish before measuring.
+            until = time.monotonic() + .3
+            while time.monotonic() < until:
+                Gtk.main_iteration_do(False)
+                time.sleep(.002)
+            return field.create_pango_layout("Graphing calculator").get_pixel_size().width
+
+        with patch.object(ed, "reposition"):
+            ed.controls.show()
+            self.assertTrue(ed.controls_host.get_visible())
+            self.assertTrue(ed.controls_host.get_has_window())
+            for field in (address, ed.version):
+                ed.active.browser = field is address
+                ed.version.set_visible(field is ed.version)
+                ed.webbar.set_visible(field is address)
+                full = size(field, 800)
+                small = size(field, 250)
+                self.assertLess(small, full)
+                self.assertGreaterEqual(small, full * .75)
+                self.assertEqual(size(field, 1800), full)
+            self.assertEqual(address.get_text(), "https://example.org/")
+            self.assertEqual(ed.version.get_active_id(), "georgia")
+            ed.controls.hide()
+            self.assertFalse(ed.controls_host.get_visible())
+            ed.active = None
+
     def test_live_scaling_defers_webkit_resize_and_ignores_late_preview(self):
         editor, board = self.w.calculator, self.w.board
         item = CalculatorItem.centered(board._geometry(), board._size())

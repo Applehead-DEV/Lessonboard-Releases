@@ -2,6 +2,21 @@
 from gi.repository import Gdk, Gtk
 
 
+# One logical pixel on the board, or one column/row in a table.
+ARROW_STEPS = {
+    Gdk.KEY_Left: (-1, 0), Gdk.KEY_KP_Left: (-1, 0),
+    Gdk.KEY_Right: (1, 0), Gdk.KEY_KP_Right: (1, 0),
+    Gdk.KEY_Up: (0, -1), Gdk.KEY_KP_Up: (0, -1),
+    Gdk.KEY_Down: (0, 1), Gdk.KEY_KP_Down: (0, 1),
+}
+
+
+def dialog_button(dialog, label, response):
+    button = dialog.add_button(label, response)
+    button.set_tooltip_text(label)
+    return button
+
+
 def cancel_on_escape(dialog, event):
     """Cancel before a focused search or filename entry can consume Escape."""
     if event.keyval != Gdk.KEY_Escape:
@@ -12,37 +27,55 @@ def cancel_on_escape(dialog, event):
 
 # id, display name, default accelerators (the first is the primary shortcut).
 COMMANDS = {
-    "help": ("Keyboard shortcuts", "F1"),
-    "new_page": ("Insert and open blank page", "<Control>m"),
+    "help": ("Keyboard Shortcuts", "F1"),
+    "new_page": ("Add blank page", "<Control>m"),
     "open_project": ("Open project…", "<Control><Shift>o"),
     "save": ("Save project", "<Control>s"),
     "save_as": ("Save project as…", "<Control><Shift>s"),
     "export_pdf": ("Export PDF…", "<Control><Shift>e"),
-    "recover": ("Recover autosave…",),
-    "import": ("Add files as separate pages", "<Control>o"),
-    "calculator": ("Insert Desmos calculator", "d"),
-    "browser": ("Insert browser", "b"),
-    "duplicate_page": ("Duplicate current page",),
+    "recover": ("Recover autosave…", "<Control><Shift>r"),
+    "import": ("Import as separate page", "<Control>o"),
+    "import_here": ("Import on this page", "<Control><Shift>i"),
+    "table": ("Table", "<Shift>t"),
+    "timer": ("Timer", "m"),
+    "stopwatch": ("Stopwatch", "w"),
+    "snapshot": ("Pin snapshot", "<Control><Shift>p"),
+    "calculator": ("Desmos", "d"),
+    "browser": ("Browser", "b"),
+    "duplicate_page": ("Duplicate current page", "<Control>d"),
+    "previews": ("Page previews", "<Alt>p"),
+    "theme": ("Toggle dark mode", "<Shift>d"),
     "previous": ("Previous page", "Left", "Page_Up"),
     "next": ("Next page", "Right", "Page_Down"),
-    "fullscreen": ("Toggle presentation fullscreen", "F11", "f"),
+    "fullscreen": ("Full screen", "F11", "f"),
     "bars": ("Show or hide presentation controls", "Tab"),
     "undo": ("Undo", "<Control>z"),
     "redo": ("Redo", "<Control><Shift>z", "<Control>y"),
+    "group": ("Group", "<Control>g"),
+    "ungroup": ("Ungroup", "<Control><Shift>g"),
+    "flip_horizontal": ("Flip horizontally", "<Shift>h"),
+    "flip_vertical": ("Flip vertically", "<Shift>v"),
     "copy": ("Copy selection", "<Control>c"),
     "paste": ("Paste", "<Control>v"),
     "paste_in_place": ("Paste in place", "<Control><Shift>v"),
-    "clear": ("Clear page annotations", "<Control><Shift>Delete"),
-    "pointer": ("Pointer tool", "v"), "pen": ("Pen tool", "p"),
-    "eraser": ("Eraser tool", "e"), "text": ("Text tool", "t"),
-    "code": ("Code block tool", "k"),
-    "line": ("Straight line tool", "l"), "arrow": ("Arrow tool (hold while dragging with Pen for one arrow)", "a"),
-    "shape": ("Last shape tool", "s"), "pan": ("Pan tool",),
+    "clear": ("Clear all", "<Control><Shift>Delete"),
+    "pointer": ("Pointer", "v"), "pen": ("Pen", "p"),
+    "eraser": ("Eraser", "e"), "text": ("Text", "t"),
+    "code": ("Code", "k"),
+    "line": ("Line", "l"), "arrow": ("Arrow", "a"),
+    "double_arrow": ("Double arrow", "<Shift>a"),
+    "shape": ("Shape", "s"), "pan": ("Pan", "h"),
+    "square": ("Square", "<Shift>s"),
+    "circle": ("Circle", "o"),
+    "equilateral": ("Equilateral triangle", "y"),
+    "right": ("Right triangle", "r"),
+    "quadrant": ("Graph · One quadrant", "q"),
+    "axes": ("Graph · Four quadrants", "x"),
     "smaller": ("Smaller pen or eraser", "<Shift>minus"),
     "larger": ("Larger pen or eraser", "<Shift>equal"),
     "zoom_in": ("Zoom in", "<Control>equal", "equal"),
     "zoom_out": ("Zoom out", "<Control>minus", "minus"),
-    "fit": ("Reset to the default page view at 100%", "<Control>0", "0"),
+    "fit": ("Reset View", "<Control>0", "0"),
     "edit_color": ("Edit current pen color", "c"),
     **{f"color{i}": (f"Select pen color {i}", str(i)) for i in range(1, 7)},
     "bold": ("Bold text", "<Control>b"), "italic": ("Italic text", "<Control>i"),
@@ -56,6 +89,7 @@ REFERENCE = (
     ("Remove page with pointer over previews", "Delete"), ("Navigate open previews", "↑ / ↓"),
     ("Add to selection", "Shift+click"), ("Snap rotation to 15°", "Shift+rotate"),
     ("Draw one straight line with Pen", "Ctrl+drag"), ("Snap line angle to 15°", "Shift+drag"),
+    ("Move a pull tab around the page", "Hold and drag"),
     ("Pan temporarily", "Middle-button drag"), ("Zoom at pointer", "Ctrl+wheel or pinch"),
     ("Adjust pen or eraser size", "Wheel or Ctrl+Shift+wheel"),
     ("Adjust a focused slider", "Arrows / Page Up / Page Down / Home / End"),
@@ -95,8 +129,8 @@ class Shortcuts:
         # Older profiles may already use these new defaults. Preserve their
         # bindings and let Restore default reclaim a key once it is free.
         claimed = {key for action in overrides for key in self.keys.get(action, ())}
-        for action in ("calculator", "browser", "code", "open_project", "save", "save_as", "export_pdf"):
-            if action not in overrides and self.defaults[action][0] in claimed:
+        for action, keys in self.defaults.items():
+            if action not in overrides and claimed.intersection(keys):
                 self.keys[action] = ()
                 overrides[action] = ""
         self.reindex()

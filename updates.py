@@ -13,7 +13,7 @@ from urllib.parse import urlsplit
 from urllib.request import HTTPRedirectHandler, Request, build_opener, HTTPSHandler
 from zipfile import ZipFile
 
-VERSION = "0.1.0"
+VERSION = "0.2.0"
 REPO = "Applehead-DEV/Lessonboard-Releases"
 RELEASES = f"https://github.com/{REPO}/releases"
 # Pin the repository identity even if its name is recycled.
@@ -63,7 +63,10 @@ def parse_release(info, name):
     tag = info["tag_name"]
     if info["draft"] or info["prerelease"] or not re.fullmatch(r"v[0-9]+\.[0-9]+\.[0-9]+", tag):
         raise ValueError("Invalid published version.")
-    if tuple(map(int, tag[1:].split("."))) <= tuple(map(int, VERSION.split("."))):
+    # A public release supersedes its matching alpha. Never downgrade to an older series.
+    current = tuple(map(int, VERSION.removesuffix("-alpha").split(".")))
+    published = tuple(map(int, tag[1:].split(".")))
+    if published < current or (published == current and not VERSION.endswith("-alpha")):
         return None
     asset = next((a for a in info["assets"] if a["name"] == name), None)
     if not asset or not re.fullmatch("sha256:[a-f0-9]{64}", asset.get("digest") or ""):

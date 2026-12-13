@@ -43,10 +43,22 @@ def configure_media():
     if configured is not None or "GST_PLUGIN_SYSTEM_PATH" in os.environ:
         return root if str(plugins) in (configured or "").split(os.pathsep) else None
     system = next((p for p in SYSTEM_DIRS if (p / "libgstcoreelements.so").exists()), None)
-    if not system or all((system / file.name).is_file() for file in plugins.glob("*.so")):
+    if not system:
+        return None
+    # Use the distro's own libav plugin first. The optional Debian bridge
+    # requires the matching FFmpeg 7 ABI and ships no FFmpeg libraries.
+    bridge = root.parent / "bridge"
+    use_bridge = (not (system / "libgstlibav.so").is_file()
+                  and (bridge / "libgstlibav.so").is_file()
+                  and all((system.parent / lib).is_file() for lib in
+                          ("libavcodec.so.61", "libavformat.so.61", "libavfilter.so.10", "libavutil.so.59")))
+    if not use_bridge and all((system / file.name).is_file() for file in plugins.glob("*.so")):
         return None
 
-    os.environ["GST_PLUGIN_SYSTEM_PATH_1_0"] = os.pathsep.join((str(system), str(plugins)))
+    search = [str(system), str(plugins)]
+    if use_bridge:
+        search.append(str(bridge))
+    os.environ["GST_PLUGIN_SYSTEM_PATH_1_0"] = os.pathsep.join(search)
     cache = Path(os.environ.get("XDG_CACHE_HOME") or Path.home() / ".cache")
     os.environ.setdefault("GST_REGISTRY_1_0", str(cache / "lessonboard" / "gst-registry.bin"))
     # Only add a library search directory for WebKit children if needed.

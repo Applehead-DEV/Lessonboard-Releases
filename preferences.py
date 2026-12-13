@@ -7,6 +7,11 @@ import re
 import tempfile
 
 MAX_PEN_WIDTH = 100
+TABLE_LIMIT = 8
+FILLED_SHAPES = ("square", "circle", "equilateral", "right")
+SHAPE_KINDS = (*FILLED_SHAPES, "quadrant", "axes")
+COLOR_OPTIONS = ("text_color", "line_color", "table_fill", "table_line_color", "table_border_color",
+                 *(kind + "_fill" for kind in FILLED_SHAPES), *(kind + "_outline" for kind in SHAPE_KINDS))
 COLOR_KEYS = ("ink", "color_2", "color_3", "color_4", "color_5", "color_6")
 
 
@@ -35,6 +40,8 @@ class Preferences:
         directory = Path(os.environ.get("XDG_CONFIG_HOME") or Path.home() / ".config")
         self.path = directory / "lessonboard" / "settings.ini"
         self.shortcuts = {}
+        self.timer_seconds = 300
+        self.timer_volume = 50
         self.last_folder = None
         self.toolbar = "left"
         self.colors = ["#176b58", "#2457c5", "#b72f39", "#7a40b0", "#c26b00", "#252936"]
@@ -48,12 +55,15 @@ class Preferences:
         self.transparency = 0
         self.theme = "day"
         self.line_style = "end"
-        self.line_color = ""  # Follow the pen until a separate line color is chosen.
         self.arrow_style = "end"
         self.shape_kind = "square"
+        self.table_rows = self.table_cols = 3
+        self.table_cell_size = None
+        for name in COLOR_OPTIONS:
+            setattr(self, name, "")
+        self.line_color = "#3478ca"
         self.text_align = "left"
         self.text_list = "none"
-        self.text_color = ""
         self.text_size = 24
         for name in BOOLEAN_OPTIONS:
             setattr(self, name, False)
@@ -100,7 +110,14 @@ class Preferences:
                     continue
                 if 0 < width <= 1000 and 1 <= css_width <= 4001 and 1 <= css_height <= 4001:
                     setattr(self, name, (width, css_width, css_height))
-            for name in ("text_color", "line_color"):
+            if "table_cell_size" in board:
+                try:
+                    cw, ch = map(float, board["table_cell_size"].split())
+                    if 1e-9 <= cw <= 100 and 1e-9 <= ch <= 100:
+                        self.table_cell_size = (cw, ch)
+                except ValueError:
+                    pass
+            for name in COLOR_OPTIONS:
                 color = board.get(name, "")
                 if re.fullmatch(r"#[0-9a-fA-F]{6}(?:[0-9a-fA-F]{2})?", color):
                     setattr(self, name, color.lower())
@@ -136,12 +153,14 @@ class Preferences:
                 self.line_style = board["line_style"]
             if board.get("arrow_style") in ("end", "both"):
                 self.arrow_style = board["arrow_style"]
-            if kind in ("square", "circle", "equilateral", "right"):
+            if kind in SHAPE_KINDS:
                 self.shape_kind = kind
             theme = board.get("theme", "").strip().lower()
             if theme in {"day", "dark"}:
                 self.theme = theme
-            for name, low, high in (("text_size", 6, 240), ("code_size", 6, 240),
+            for name, low, high in (("timer_seconds", 1, 5999), ("timer_volume", 0, 100),
+                                    ("table_rows", 1, TABLE_LIMIT), ("table_cols", 1, TABLE_LIMIT),
+                                    ("text_size", 6, 240), ("code_size", 6, 240),
                                     ("code_indent_width", 1, 8), ("width", 1, MAX_PEN_WIDTH),
                                     ("eraser_width", 1, 64), ("transparency", 0, 100)):
                 try:
@@ -167,9 +186,10 @@ class Preferences:
                 f"eraser_width = {self.eraser_width}\neraser_mode = {self.eraser_mode}\n"
                 f"line_style = {self.line_style}\narrow_style = {self.arrow_style}\n"
                 f"shape_kind = {self.shape_kind}\ntransparency = {self.transparency}\ntheme = {self.theme}\n")
-        for name in (*BOOLEAN_OPTIONS, *CHOICES, "text_color", "line_color", "text_size", "code_size", "code_indent_width"):
+        for name in (*BOOLEAN_OPTIONS, *CHOICES, "timer_seconds", "timer_volume", *COLOR_OPTIONS,
+                     "table_rows", "table_cols", "text_size", "code_size", "code_indent_width"):
             data += f"{name} = {getattr(self, name)}\n"
-        for name in WEB_SIZES:
+        for name in (*WEB_SIZES, "table_cell_size"):
             size = getattr(self, name)
             if size:
                 data += f"{name} = {' '.join(map(str, size))}\n"

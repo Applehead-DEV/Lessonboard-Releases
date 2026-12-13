@@ -114,7 +114,7 @@ class ShortcutTests(unittest.TestCase):
             try:
                 w.add_blank_page()
                 for menu in (w.pen_button, w.eraser_button, w.line_button, w.shape_button,
-                             w.add_page_button, w.files.control, w.actions_button):
+                             w.add_page_button, w.insert_table_button, w.files.control, w.actions_button):
                     menu.set_active(True)
                     self.assertTrue(menu.get_active())
                     tool = w.tool
@@ -165,6 +165,60 @@ class ShortcutTests(unittest.TestCase):
             finally:
                 w.destroy()
             self.assertFalse(Preferences().shortcuts)
+
+    def test_tool_defaults_menu_labels_and_custom_hints(self):
+        from lessonboard import LessonWindow
+        with tempfile.TemporaryDirectory() as directory, patch.dict(os.environ, XDG_CONFIG_HOME=directory):
+            w = LessonWindow(None)
+            self.addCleanup(w.destroy)
+            w.add_blank_page()
+            self.assertEqual([b.get_label() for b in (w.insert_page_button, w.add_files_button,
+                                                      w.import_here_button)],
+                             ["Add blank page", "Import as separate page", "Import on this page"])
+            self.assertTrue(all(w.shortcuts.keys.values()))
+            shift = Gdk.ModifierType.SHIFT_MASK
+            for key, kind in ((Gdk.KEY_x, "axes"), (Gdk.KEY_q, "quadrant")):
+                self.assertTrue(w.key_press(w, press(key)))
+                self.assertEqual(w.board.shape_kind, kind)
+                self.assertIn(w.shortcuts.label(kind), w.shape_choices[kind].get_tooltip_text())
+            self.assertTrue(w.key_press(w, press(Gdk.KEY_t, shift)))
+            self.assertTrue(w.insert_table_button.get_active())
+            w.close_tool_menus()
+            for key, watch in ((Gdk.KEY_w, True), (Gdk.KEY_m, False)):
+                self.assertTrue(w.key_press(w, press(key)))
+                panel = w.timers.settings
+                self.assertEqual(panel.watch, watch)
+                panel.popup.destroy()
+                w.timers.settings = None
+                w.board.grab_focus()
+            with patch.object(w, "choose_files") as choose:
+                self.assertTrue(w.key_press(w, press(Gdk.KEY_i, shift | Gdk.ModifierType.CONTROL_MASK)))
+                choose.assert_called_once_with(insert=True)
+            w.shortcuts.assign("stopwatch", "j")
+            w.refresh_shortcut_hints()
+            self.assertEqual(w.add_page_button.get_tooltip_text(), "Add")
+            self.assertEqual(w.files.control.get_tooltip_text(), "File")
+            for name, title in (("pointer", "Pointer"), ("pen", "Pen"), ("line", "Line"),
+                                ("eraser", "Eraser"), ("shape", "Shape"), ("text", "Text"),
+                                ("table", "Table"), ("code", "Code"), ("calculator", "Desmos"),
+                                ("browser", "Browser"), ("pan", "Pan"), ("timer", "Timer")):
+                widget = getattr(w, ("insert_table" if name == "table" else name) + "_button")
+                self.assertEqual(widget.get_tooltip_text(), w.shortcut_hint(name, title))
+            for action, widget, title in (("fullscreen", w.present_button, "Full screen"),
+                                          ("fit", w.fit_button, "Reset View"),
+                                          ("clear", w.clear_button, "Clear all")):
+                self.assertEqual(widget.get_tooltip_text(), w.shortcut_hint(action, title))
+            for theme, title in (("day", "Dark mode"), ("dark", "Day mode")):
+                w.prefs.theme = theme
+                w.apply_theme()
+                self.assertEqual(w.theme_button.get_tooltip_text(), w.shortcut_hint("theme", title))
+            self.assertEqual(w.timers.open().modes[1].get_tooltip_text(), "Stopwatch (J)")
+            w.timers.settings.close()
+            saved = {"pen": "w", "eraser": "x"}
+            keys = Shortcuts(saved)
+            self.assertEqual(keys.lookup(press(Gdk.KEY_w)), "pen")
+            self.assertFalse(keys.keys["stopwatch"])
+            self.assertFalse(keys.keys["axes"])
 
     def test_custom_printable_shortcut_yields_to_text_entry(self):
         from lessonboard import LessonWindow

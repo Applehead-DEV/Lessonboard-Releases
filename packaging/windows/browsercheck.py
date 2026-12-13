@@ -113,8 +113,11 @@ def check_playback(window, tab):
 
     print("Browser", x, y, width, height, "board origin", ox, oy, "scale", scale)
     moving("Interactive")
+    # Windows queues mouse input. Pump GTK until each gesture takes effect
+    # without sending another click or changing the editor state ourselves.
+    assert editor.active is tab
     click(round((ox+6)*scale), round((oy+6)*scale))
-    assert editor.active is None and tab in editor.playback
+    wait(lambda: editor.active is None and tab in editor.playback, seconds=3)
     moving("Clicked outside")
     window.select_tool("pen")
     left, top, pw, ph = board._geometry()
@@ -131,10 +134,10 @@ def check_playback(window, tab):
     window.undo()
     window.select_tool("pointer")
     pause(.2)
+    assert editor.active is None and tab in editor.playback
     click(*point(.45, .4), count=2)
-    pause(.25)
+    wait(lambda: editor.active is tab and tab not in editor.playback, seconds=3)
     print("Reopened", editor.active is tab)
-    assert editor.active is tab
     moving("After double click")
     window.pen_button.clicked()
     assert 0xff00ff not in moving("Back to drawing")

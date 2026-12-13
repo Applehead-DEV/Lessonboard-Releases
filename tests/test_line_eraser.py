@@ -27,9 +27,11 @@ class LineEraserTests(unittest.TestCase):
         self.assertTrue(line.hit_sweep((200, 306), (500, 306), 2, self.geo))
         self.assertFalse(line.hit_sweep((200, 308), (500, 308), 2, self.geo))
         self.assertFalse(line.hit_sweep((97, 300), (97, 300), 2, self.geo))
-        for x in (134, 866):
-            self.assertTrue(self.arrow.hit_sweep((x, 316), (x, 316), 1, self.geo))
-            self.assertFalse(line.hit_sweep((x, 316), (x, 316), 1, self.geo))
+        self.assertEqual(self.arrow.dimensions(self.geo)[2], 30)
+        for x in (126, 874):
+            self.assertTrue(self.arrow.hit_sweep((x, 312), (x, 312), 1, self.geo))
+            self.assertFalse(line.hit_sweep((x, 312), (x, 312), 1, self.geo))
+        self.assertFalse(self.arrow.hit_sweep((134, 316), (134, 316), 1, self.geo))
         self.assertFalse(self.arrow.hit_sweep((898, 315), (899, 315), 1, self.geo))
         self.assertTrue(self.arrow.hit_sweep((850, 315), (940, 315), 1, self.geo))
         invisible = replace(self.arrow, opacity=0)
@@ -50,9 +52,9 @@ class LineEraserTests(unittest.TestCase):
         self.assertEqual(self.arrow.erase_brush(cut, (-120, 215, 3000, 1800))[0].pos, a.pos)
 
     def test_tip_hit_only_removes_that_head(self):
-        cut = self.brush((.865, .525), width=.004)
+        cut = self.brush((.874, .518), width=.004)
         piece, = self.arrow.erase_brush(cut, self.geo)
-        self.assert_points(piece, (860, 300), (100, 300))
+        self.assert_points(piece, (870, 300), (100, 300))
         self.assertEqual(piece.style, "end")
         short = replace(self.arrow, vector=(.03, 0), style="end")
         self.assertEqual(short.erase_brush(self.brush((.115, .5)), self.geo), ())

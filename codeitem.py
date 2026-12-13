@@ -534,6 +534,8 @@ class CodeItem:
     indent_width: int = 4
     guides: bool = True
     key: object = field(default_factory=object)
+    group_id: str | None = field(default=None, kw_only=True)
+    group_clip: tuple | None = field(default=None, kw_only=True)  # Page-relative x, y, width, height.
     manual_width: float | None = None
     max_height: float | None = None
     height_is_fixed: bool = False

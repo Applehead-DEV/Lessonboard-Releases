@@ -9,7 +9,7 @@ gi.require_version("Gtk", "3.0")
 gi.require_version("PangoCairo", "1.0")
 from gi.repository import Gdk, Gtk, Pango, PangoCairo
 
-from colorpicker import choose_color, color_hex, icon_button, rgba
+from colorpicker import choose_color, color_hex, icon_button, rgba, swatch_chip
 from textlayer import Span
 
 
@@ -69,14 +69,14 @@ class InlineTextControls:
         self.view.connect("key-press-event", self._key_press)
 
         self.toolbar = Gtk.Box(spacing=5)
-        self.toolbar.get_style_context().add_class("tools")
         self.toolbar.get_style_context().add_class("inline-text-tools")
         if self._compact_css is None:
             provider = Gtk.CssProvider()
             provider.load_from_data(b"""
-                .inline-text-tools button { min-width: 21px; min-height: 24px; padding: 2px; }
-                .inline-text-tools .format-letter { font-family: sans-serif; font-size: 15px; }
-                .inline-text-tools spinbutton entry { min-width: 3em; padding: 1px 2px; }
+                .inline-text-tools button { min-width: 22px; min-height: 22px; padding: 0; }
+                .inline-text-tools .format-letter { font-family: sans-serif; font-size: 13px; }
+                .inline-text-tools spinbutton, .inline-text-tools spinbutton entry { min-height: 20px; }
+                .inline-text-tools spinbutton entry { min-width: 3em; padding: 0 2px; }
             """)
             Gtk.StyleContext.add_provider_for_screen(parent.get_screen(), provider,
                                                     Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION + 1)
@@ -112,16 +112,9 @@ class InlineTextControls:
 
         self.color_button = Gtk.Button()
         label_control(self.color_button, "Text color")
-        self._chip = Gtk.DrawingArea()
-        self._chip.set_size_request(16, 3)
         self._chip_color = rgba("#000000")
-        self._chip.connect("draw", self._draw_chip)
-        color_icon = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, valign=Gtk.Align.CENTER)
-        letter = Gtk.Label(label="A")
-        letter.get_style_context().add_class("format-letter")
-        color_icon.add(letter)
-        color_icon.add(self._chip)
-        self.color_button.add(color_icon)
+        self._chip = swatch_chip(lambda: self._chip_color)
+        self.color_button.add(self._chip)
         self.color_button.connect("clicked", self._choose_color)
         self._append(styles, self.color_button)
 
@@ -143,9 +136,8 @@ class InlineTextControls:
             self._append(paragraph, button)
 
         self.more = Gtk.MenuButton()
-        self.more.set_image(Gtk.Image.new_from_icon_name("view-more-symbolic", Gtk.IconSize.BUTTON))
+        self.more.set_image(Gtk.Image.new_from_icon_name("view-more-horizontal-symbolic", Gtk.IconSize.BUTTON))
         self.more.set_focus_on_click(False)
-        self.more.set_size_request(36, 32)
         label_control(self.more, "More text formatting")
         self.toolbar.pack_end(self.more, False, False, 0)
         self.popup = Gtk.Popover.new(self.more)
@@ -167,7 +159,7 @@ class InlineTextControls:
         # Move whole groups, retaining their values, callbacks and shortcuts.
         gap = self.toolbar.get_spacing()
         widths = [group.get_preferred_width().natural_width for group in self.groups]
-        room = width - 6  # Toolbar padding and border.
+        room = width - 4  # Frame padding and border.
         count = len(widths)
         if sum(widths) + gap * (count - 1) > room:
             room -= self.more.get_size_request().width
@@ -427,11 +419,6 @@ class InlineTextControls:
                 self._typing = self._deleted_style
             self._refresh(keep_typing=self._deleted_style is not None)
             self.on_change()
-
-    def _draw_chip(self, widget, cr):
-        Gdk.cairo_set_source_rgba(cr, self._chip_color)
-        cr.paint()
-        return False
 
     def _choose_color(self, *_):
         if self.item is None:
