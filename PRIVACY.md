@@ -1,6 +1,6 @@
 # Lessonboard privacy policy
 
-This describes the desktop app in the 0.2.0.
+This policy covers Lessonboard 0.2.0 for Windows and Linux.
 
 ## Lessons and local files
 
