@@ -11,8 +11,10 @@ class FullscreenBars:
         self.window = window
         self.overlay = window.overlay
         self.header, self.tools, self.footer = window.header, window.tools, window.footer
-        self.bars = (self.header, self.tools, self.footer)
+        self.rail = window.page_sidebar.rail
+        self.bars = (self.header, self.tools, self.footer, self.rail)
         self.touch_pinned = False
+        window.board.edge_tap = self._edge_tap
         def panel_button(icon, title, action):
             control = Gtk.Button()
             control.set_image(local_icon(icon))
@@ -23,6 +25,10 @@ class FullscreenBars:
             return control
         self.reveal = panel_button("panel-open", "Show presentation controls", self.show_for_touch)
         self.collapse = panel_button("panel-close", "Hide presentation controls", self.hide_for_touch)
+        self.pin = panel_button("panel-open", "Show presentation controls", self.show_for_touch)
+        self.pin.set_no_show_all(True)
+        self.footer.pack_start(self.pin, False, False, 0)
+        self.footer.reorder_child(self.pin, 0)
         self.collapse.set_no_show_all(True)
         self.footer.pack_start(self.collapse, False, False, 0)
         self.footer.reorder_child(self.collapse, 0)
@@ -44,43 +50,57 @@ class FullscreenBars:
         self.motion.connect("leave", lambda *_: self._motion(-1000, -1000))
         self.header.connect("size-allocate", self._header_size)
         self.footer.connect("size-allocate", self._footer_size)
+        self.tools.connect("size-allocate", self._tools_size)
 
     def update_reveal(self, *_):
-        self.collapse.set_visible(self.window.presenting and self.footer.get_visible())
+        visible = self.window.presenting and self.footer.get_visible()
+        self.collapse.set_visible(visible and self.touch_pinned)
+        self.pin.set_visible(visible and not self.touch_pinned)
         self.reveal.set_visible(self.window.presenting and not self.footer.get_visible())
 
     def show_for_touch(self, *_):
         self.cancel_timers()
+        self.window.page_sidebar._close()
         self.touch_pinned = True
         for bar in self.bars:
             bar.show()
+        self.update_reveal()
 
     def hide_for_touch(self, *_):
         self.cancel_timers()
+        self.window.page_sidebar._close()
         self.touch_pinned = False
         for bar in self.bars:
             bar.hide()
         self.window.board.grab_focus()
 
-    def resume_auto_hide(self):
-        if self.touch_pinned:
-            self.touch_pinned = False
-            self._motion(-1, -1)
+    def _rail_margins(self, width, height):
+        side = self.window.prefs.toolbar
+        rail = self.frames[self.rail]
+        rail.set_margin_top(self.frames[self.tools].get_margin_top() + (height if side == "top" else 0))
+        rail.set_margin_end(width if side == "right" else 0)
+
+    def _tools_size(self, bar, rect):
+        if self.window.presenting and self.rail in self.frames:
+            self._rail_margins(rect.width, rect.height)
 
     def _header_size(self, bar, rect):
         if self.window.presenting and self.tools in self.frames:
             self.frames[self.tools].set_margin_top(rect.height)
+            self._rail_margins(self.tools.get_allocated_width(), self.tools.get_allocated_height())
 
     def _footer_size(self, bar, rect):
-        if (self.window.presenting and self.tools in self.frames
-                and self.window.prefs.toolbar != "top"):
-            self.frames[self.tools].set_margin_bottom(rect.height)
+        if self.window.presenting and self.rail in self.frames:
+            self.frames[self.rail].set_margin_bottom(rect.height)
+            if self.window.prefs.toolbar != "top":
+                self.frames[self.tools].set_margin_bottom(rect.height)
 
     def layout(self, fullscreen):
-        self.touch_pinned = False
+        self.touch_pinned = fullscreen
         self.cancel_timers()
         side = self.window.prefs.toolbar
         h, f = self.header.get_allocated_height(), self.footer.get_allocated_height()
+        self.window.page_sidebar._close()
         if fullscreen:
             # GtkOverlay's edge alignment can allocate just the control width,
             # losing the padding GtkBox gave this dock in the ordinary layout.
@@ -99,6 +119,9 @@ class FullscreenBars:
             self.frames[self.footer].set_valign(Gtk.Align.END)
             dock = self.frames[self.tools]
             dock.set_margin_top(h)
+            self.frames[self.rail].set_halign(Gtk.Align.END)
+            self.frames[self.rail].set_margin_bottom(f)
+            self._rail_margins(dock_width, dock_height)
             if side == "top":
                 self.tools.set_size_request(-1, dock_height)
                 dock.set_valign(Gtk.Align.START)
@@ -117,6 +140,7 @@ class FullscreenBars:
                 frame.destroy()
             self.frames.clear()
             self.tools.set_size_request(*self.dock_request)
+            self.overlay.get_parent().pack_end(self.rail, False, False, 0)
             self.window.dock_header()
             self.window.root.pack_end(self.footer, False, False, 0)
             if side == "right":
@@ -141,11 +165,10 @@ class FullscreenBars:
         self._motion(*self._pointer_position())
         return GLib.SOURCE_REMOVE
 
-    def _near_bars(self, x, y):
+    def _near_bars(self, x, y, edge=8):
         width, height = self.overlay.get_allocated_width(), self.overlay.get_allocated_height()
-        edge = 8
         if not 0 <= x < width or not 0 <= y < height:
-            return False, False, False
+            return (False,) * len(self.bars)
         # Hovering a tab should neither reveal a hidden bar over it nor
         # retract an already visible bar and move the tab out from under it.
         if self.window.park_tabs.press or self.window.park_tabs.contains(x, y):
@@ -161,12 +184,44 @@ class FullscreenBars:
             depth = self.tools.get_allocated_width() if self.tools.get_visible() else edge
             tools = x < depth if side == "left" else x >= width - depth
             tools &= dock.get_margin_top() <= y < height - dock.get_margin_bottom()
-        return header, tools, footer
+        rail = self.frames[self.rail]
+        depth = rail.get_margin_end() + self.rail.get_allocated_width() if self.rail.get_visible() else edge
+        numbers = x >= width - depth and rail.get_margin_top() <= y < height - rail.get_margin_bottom()
+        # Treat adjacent right-hand controls as one hover region.
+        if side == "right":
+            tools = numbers = tools or numbers
+        return header, tools, footer, numbers
+
+    def _edge_tap(self, x, y):
+        if self.touch_pinned or not self.frames or self.window.board.trash.active:
+            return None
+        targets = [bar for bar, near in zip(self.bars, self._near_bars(x, y, edge=18))
+                   if near and not bar.get_visible()]
+        if not targets:
+            return None
+
+        def reveal():
+            if self.touch_pinned or not self.frames:
+                return
+            for bar in targets:
+                self._cancel_timer(bar)
+                bar.show()
+                self.timers[bar] = GLib.timeout_add(2200, self._hide, bar, True)
+
+        return reveal
 
     def _motion(self, x, y):
         if self.touch_pinned or not self.window.presenting or not self.frames:
             return
+        # A touchscreen can leave a synthetic mouse pointer parked on the edge.
+        event = Gtk.get_current_event()
+        device = event.get_source_device() if event else None
+        if device and device.get_source() == Gdk.InputSource.TOUCHSCREEN:
+            return
         for bar, near in zip(self.bars, self._near_bars(x, y)):
+            if self.window.board.trash.active and bar is not self.footer:
+                self._cancel_timer(bar)
+                continue
             if near:
                 self._cancel_timer(bar)
                 bar.show()
@@ -176,21 +231,31 @@ class FullscreenBars:
     def _pinned(self, bar):
         if bar is self.footer:
             return self.window.board.trash.active or self.window.get_focus() == self.window.zoom_label or self.window.actions_button.get_active()
+        if self.window.board.trash.active:
+            return True
+        if bar is self.rail:
+            # A reveal timeout can expire between touch-down and release.
+            # Allow the grid button or a page number to finish its click.
+            sidebar = self.window.page_sidebar
+            return sidebar.opened or sidebar.blank_tap.is_active()
         if bar is self.header:
-            return self.window.chooser is not None
+            settings = self.window.timers.settings
+            # Hiding an anchor dismisses its popover mid-touch.
+            return (self.window.chooser is not None or self.window.files.control.get_active()
+                    or (settings is not None and settings.card is None))
         if bar is self.tools:
             return self.window.color_dialog is not None or any(
                 button.get_popover().get_mapped() for button in self.tools.get_children()
                 if isinstance(button, Gtk.MenuButton) and button.get_popover())
         return False
 
-    def _hide(self, bar):
+    def _hide(self, bar, touch=False):
         if self._pinned(bar):
             return GLib.SOURCE_CONTINUE
         self.timers.pop(bar, None)
         # Mapping a native child can send the overlay a synthetic leave while the
         # pointer is stationary. Verify the actual position at the hide deadline.
-        if not self._near_bars(*self._pointer_position())[self.bars.index(bar)]:
+        if touch or not self._near_bars(*self._pointer_position())[self.bars.index(bar)]:
             bar.hide()
         return GLib.SOURCE_REMOVE
 
@@ -207,11 +272,8 @@ class FullscreenBars:
             self._cancel_timer(bar)
 
     def toggle(self):
-        self.touch_pinned = False
-        self.cancel_timers()
-        visible = not all(bar.get_visible() for bar in self.bars)
-        for bar in self.bars:
-            bar.set_visible(visible or self._pinned(bar))
-        if visible:
-            self._check_pointer()
-        self.window.board.grab_focus()
+        if self.touch_pinned:
+            self.hide_for_touch()
+        else:
+            self.show_for_touch()
+            self.window.board.grab_focus()

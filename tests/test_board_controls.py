@@ -23,6 +23,39 @@ class BoardControlTests(unittest.TestCase):
         self.addCleanup(self.w.destroy)
         self.w.add_blank_page()
 
+    def test_delivered_page_results_release_without_cyclic_collection(self):
+        import gc
+        import weakref
+        from concurrent.futures import Future
+        from unittest.mock import patch
+        from gi.repository import GLib
+        from lessonboard import Page
+
+        w = self.w
+        doc = w.pages[0].document
+        w.pages.extend(Page(doc, 0) for _ in range(8))
+        refs = []
+        was_enabled = gc.isenabled()
+        gc.disable()
+        try:
+            with patch.object(w.executor, "submit", new=lambda *_: Future()):
+                for dest in range(1, 9):
+                    w.next_button.clicked()
+                    job = w.pending_page
+                    refs.append(weakref.ref(job))
+                    job.set_result(doc.render(0))
+                    del job
+                    for _ in range(100):
+                        if w.pending_page is None:
+                            break
+                        GLib.MainContext.default().iteration(False)
+                    self.assertEqual(w.index, dest)
+            self.assertEqual(len(w.cache), 2)
+            self.assertFalse(any(ref() is not None for ref in refs))
+        finally:
+            if was_enabled:
+                gc.enable()
+
     def test_icon_and_about(self):
         from unittest.mock import patch
         from gi.repository import Gdk
@@ -393,24 +426,84 @@ class BoardControlTests(unittest.TestCase):
         self.assertEqual(w.board._pan, (45, 30))
         self.assertFalse(w.pages[0].strokes)
 
+    def test_public_github_link(self):
+        from unittest.mock import patch
+        from updates import REPO
+        w = self.w
+        w.actions_button.set_active(True)
+        github = w.about_button.get_parent().get_children()[1]
+        self.assertEqual(github.get_tooltip_text(), "Lessonboard GitHub")
+        self.assertEqual(github.get_accessible().get_name(), "Lessonboard GitHub")
+        icon, _ = github.get_image().get_gicon()
+        from gi.repository import GdkPixbuf
+        pixbuf = GdkPixbuf.Pixbuf.new_from_file(icon.get_file().get_path())
+        self.assertEqual((pixbuf.get_width(), pixbuf.get_height()), (16, 16))
+        with patch("webbar.open_in_browser") as launch, patch("updatedialog.UpdateDialog") as check:
+            github.clicked()
+            launch.assert_called_once_with(w, f"https://github.com/{REPO}")
+            check.assert_not_called()
+        self.assertFalse(w.actions_button.get_active())
+        self.assertFalse(any(isinstance(d, Gtk.AboutDialog) for d in Gtk.Window.list_toplevels()))
+
     def test_shortcuts_menu_and_restoring_controls(self):
         w = self.w
         w.insertion.place("Select me", None)
         w.actions_button.set_active(True)
         entries = w.actions_button.get_popover().get_child().get_children()
-        self.assertEqual([entry.get_label() for entry in entries], ["Keyboard Shortcuts", "Check for Updates", "About"])
-        entries[0].clicked()
+        about, github = entries[3].get_children()
+        self.assertIs(about, w.about_button)
+        self.assertEqual([entry.get_label() for entry in (*entries[:3], about, entries[4])],
+                         ["Auto-show touch keyboard", "Keyboard Shortcuts", "Check for Updates", "About", "Help"])
+        entries[1].clicked()
         self.assertTrue(w.shortcut_editor.get_visible())
         w.shortcut_editor.destroy()
 
         w.presenting = True
         w.presentation_layout(True)
-        w.footer.hide()
+        self.assertTrue(w.fullscreen_bars.touch_pinned)
+        self.assertTrue(all(bar.get_visible() for bar in w.fullscreen_bars.bars))
+        w.fullscreen_bars.collapse.clicked()
         self.assertTrue(w.fullscreen_bars.reveal.get_visible())
         w.fullscreen_bars.reveal.clicked()
         self.assertTrue(all(bar.get_visible() for bar in w.fullscreen_bars.bars))
         w.close_tool_menus()
-        self.assertFalse(w.fullscreen_bars.touch_pinned)
+        bars = w.fullscreen_bars
+        self.assertTrue(bars.touch_pinned)
+        bars._motion(-1, -1)
+        self.assertFalse(bars.timers)
+        self.assertIs(bars.rail.get_parent(), bars.frames[bars.rail])
+        w.page_sidebar._open()
+        bars.collapse.clicked()
+        self.assertFalse(w.page_sidebar.opened)
+        self.assertFalse(bars.touch_pinned)
+        self.assertFalse(any(bar.get_visible() for bar in bars.bars))
+        w.toggle_controls()
+        self.assertTrue(bars.touch_pinned)
+        self.assertTrue(all(bar.get_visible() for bar in bars.bars))
+        self.assertFalse(w.page_sidebar.opened)
+        w.toggle_controls()
+        self.assertFalse(any(bar.get_visible() for bar in bars.bars))
+        w.presenting = False
+        w.presentation_layout(False)
+        self.assertIs(bars.rail.get_parent(), w.overlay.get_parent())
+        self.assertTrue(bars.rail.get_visible())
+
+    def test_presentation_rail_hover_ignores_object_drag(self):
+        from unittest.mock import patch
+        w = self.w
+        w.presenting = True
+        w.presentation_layout(True)
+        bars = w.fullscreen_bars
+        bars.hide_for_touch()
+        with patch.object(w.overlay, "get_allocated_width", return_value=1200), \
+                patch.object(w.overlay, "get_allocated_height", return_value=800):
+            with patch.object(w.board.trash, "active", True):
+                bars._motion(1199, 400)
+                self.assertFalse(bars.rail.get_visible())
+            bars._motion(1199, 400)
+            self.assertTrue(bars.rail.get_visible())
+            bars._motion(600, 400)
+            self.assertIn(bars.rail, bars.timers)
         w.presenting = False
         w.presentation_layout(False)
 

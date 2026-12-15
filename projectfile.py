@@ -28,9 +28,10 @@ from pageitems import CalculatorItem, ImageItem, PageAddition, WebItem
 from shapes import AXES, ShapeItem, SHAPES
 from tableitem import LIMIT, MAX_TEXT, MAX_WIDTH as TABLE_MAX_WIDTH, TableItem
 from textlayer import Span, TextItem
+from hyperlinks import safe_url
 
 
-_VERSION = 5
+_VERSION = 6
 _MANIFEST = "lesson.json"
 _MAX_JSON = 32 << 20
 _MAX_ASSETS = 1024 << 20
@@ -50,6 +51,8 @@ def _record(obj):
     # Skip caches, in-process object identities, and Cairo handles.
     return {f.name: getattr(obj, f.name) for f in fields(obj)
             if f.name not in ("key", "surface")
+            and (f.name != "link" or obj.link is not None)
+            and (f.name != "links" or obj.links)
             and (f.name != "end_arrow" or obj.end_arrow)
             and (f.name not in ("group_id", "group_clip") or getattr(obj, f.name) is not None)}
 
@@ -227,6 +230,9 @@ class _Writer:
                 self.version = max(self.version, 4 if item.group_clip else 3)
             elif isinstance(item, TableItem) or (isinstance(item, ShapeItem) and item.kind in AXES):
                 self.version = max(self.version, 2)
+            if ((isinstance(item, TextItem) and any(s.link for s in item.spans))
+                    or (isinstance(item, ImageItem) and item.links)):
+                self.version = max(self.version, 6)  # Preserve embedded link targets on resave.
             data = _record(item)
             data["type"] = _NAMES[type(item)]
             if isinstance(item, ImageItem):
@@ -285,6 +291,15 @@ def _sequence(value):
 def _vector(value, length, low=-100, high=100):
     _check(len(_sequence(value)) == length)
     return tuple(_number(n, low, high) for n in value)
+
+
+def _image_links(data):
+    for link in _sequence(data):
+        _check(len(_sequence(link)) == 5 and isinstance(link[4], str))
+        x, y, w, h = _vector(link[:4], 4, 0, 1)
+        url = safe_url(link[4])
+        _check(url and w > 0 and h > 0 and x+w <= 1 and y+h <= 1)
+        yield x, y, w, h, url
 
 
 def _check_park(edge, fraction, content):
@@ -356,6 +371,8 @@ def _spans(data):
     last = 0
     for row in _sequence(data["spans"]):
         span = Span(**row)
+        if span.link is not None:
+            _check(safe_url(span.link) is not None)
         _integer(span.start, last)
         last = _integer(span.end, span.start + 1, len(data["text"]))
         for flag in (span.bold, span.italic, span.underline):
@@ -506,6 +523,7 @@ class _Reader:
             _check(left < right <= image.get_width() and top < bottom <= image.get_height())
         if cls is ImageItem:
             layout = {k: _boolean(data.get(k, False)) for k in ("flip_x", "flip_y")}
+            layout["links"] = tuple(_image_links(data.get("links", [])))
         else:
             layout = {k: _number(data[k], 1) for k in ("layout_width", "layout_height")}
         return cls(image, pos, _number(data["width"], 1e-12, 100), crop=crop,
@@ -557,7 +575,7 @@ def load_project(path):
                    sum(f.file_size for f in entries) <= _MAX_ASSETS + _MAX_JSON)
             _check(archive.getinfo(_MANIFEST).file_size <= _MAX_JSON)
             data = json.loads(archive.read(_MANIFEST))
-            if data["version"] not in (1, 2, 3, 4, _VERSION):
+            if data["version"] not in (1, 2, 3, 4, 5, _VERSION):
                 raise ValueError("This project needs a different version of Lessonboard.")
             pages = _sequence(data["pages"])
             _check(0 < len(pages) <= _MAX_PAGES)

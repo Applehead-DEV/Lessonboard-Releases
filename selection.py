@@ -1,12 +1,13 @@
 """Pointer gestures and immutable, single-step transformations of page annotations."""
 from dataclasses import dataclass, replace
-from math import dist
+from math import ceil, dist, floor
 from codeitem import block_metrics
-from lineitem import LineItem
+from lineitem import LineItem, MIN_HANDLE_SPAN
 from pageitems import TableItem, CodeItem, ImageItem, ItemChange, WebItem
 from calculatorframe import transformed as transform_web
 from shapes import HANDLES, ShapeItem
 from imagecrop import GroupFrame, ImageCrop, clip_rect
+from tableitem import MAX_WIDTH as MAX_TABLE_LINE_WIDTH
 from textlayer import TextItem, handle_at, paint_selection
 
 
@@ -149,6 +150,10 @@ class TransformPlan:
                 box = stroke_box(op, self.geometry)
                 cuts = op.cuts + tuple(cut for j, cut, bounds in self.brushes if j > i and intersects(box, bounds))
                 self.pens.append((i, op, cuts))
+        self.ink_min_scale = 0
+        if not self.items and self.pens:
+            weight = max(pen.width*min(1, pen.brush_aspect) for _, pen, _ in self.pens)
+            self.ink_min_scale = .5/max(.5, weight*self.geometry[2])
 
     def edge_flip(self, rect, bounds, horizontal):
         """Reflect around a visible edge, keeping tips and outlines in view."""
@@ -282,6 +287,8 @@ class Gesture:
     plan: TransformPlan | None = None
     transform: Transform = Transform()
     change: GroupChange | None = None
+    web_preview: tuple | None = None
+    background: tuple | None = None  # Owned by this drag only, never part of a lesson.
     painted: GroupChange | None = None  # Last ink preview actually drawn, not the last pointer event.
 
 
@@ -443,6 +450,8 @@ class PointerSelection:
 
     def begin(self, x, y, shift, touch=False):
         board = self.board
+        if not shift and board.on_marquee:
+            board.on_marquee(None)
         rect = self.rect()
         geometry = board._geometry()
         handle = self.handle(rect, x, y, touch) if rect else None
@@ -499,7 +508,7 @@ class PointerSelection:
         if drag.action in ("n", "s"):
             room = ay-oy if north else oy+ph-ay
             scale = 1 + (-dy if north else dy) / h
-            minimum, maximum = min(1, 2/h), max(1, room/h)
+            minimum, maximum = min(1, MIN_HANDLE_SPAN/h), max(1, room/h)
             for item in drag.plan.web:
                 minimum = max(minimum, min(1, 100/item.layout_height))
                 maximum = min(maximum, max(1, 4000/item.layout_height))
@@ -510,7 +519,7 @@ class PointerSelection:
             scale = max(minimum, min(maximum, scale))
             return Transform(scale_y=scale, dy=(ay-oy)/ph * (1-scale))
         if drag.action in ("w", "e"):
-            minimum = min(1, 2 / max(2, w))
+            minimum = MIN_HANDLE_SPAN / max(MIN_HANDLE_SPAN, w)
             for item in drag.plan.code:
                 minimum = max(minimum, min(1, 80 / item.width))
             for item in drag.plan.web:
@@ -525,7 +534,10 @@ class PointerSelection:
         vx, vy = (-w if west else w), (-h if north else h)
         scale = 1 + (vx * dx + vy * dy) / max(.0001, w * w + h * h)
         limit_y = (ay - oy if north else oy + ph - ay) / max(.0001, h)
-        min_scale = min(1, 2 / max(2, w, h))
+        # Keep both sides of the visible frame usable. Thin pen marks have
+        # no frame of their own, so constrain their length and brush instead.
+        span = min(w, h) if drag.plan.items else max(w, h)
+        min_scale = max(drag.plan.ink_min_scale, MIN_HANDLE_SPAN / max(MIN_HANDLE_SPAN, span))
         max_scale = max(1, min(limit_x, limit_y))
         for item in drag.plan.code:
             min_scale = max(min_scale, min(1, 6 / item.size))
@@ -574,7 +586,8 @@ class PointerSelection:
             line = self.single_line()
             geo = drag.plan.geometry
             point = line.endpoints(geo)[int(drag.action == "end")]
-            moved = line.aim(drag.action, (point[0]+dx, point[1]+dy), geo, snap)
+            moved = line.aim(drag.action, (point[0]+dx, point[1]+dy), geo, snap,
+                             minimum=MIN_HANDLE_SPAN)
             drag.change = GroupChange((), ((line, moved),))
         elif self.single_shape() and (drag.action in HANDLES or drag.action == "rotate"):
             shape = self.single_shape()
@@ -590,9 +603,57 @@ class PointerSelection:
                 transform = self._transform(drag, dx, dy)
             if transform == drag.transform:
                 return
+            old = drag.transform
             drag.transform = transform
             drag.change = None
+            if (not final and drag.action in ("move", "group")
+                    and self._queue_move(drag, old)):
+                return
         self.board.queue_draw()
+
+    def _queue_move(self, drag, old):
+        # During translation only the old and new footprints change. Invalidating
+        # the entire board also repaints every overlapping presentation panel.
+        if len(self.objects) > 1:
+            # Other groups may have text overhangs, clips or ink outside their
+            # frame. Limit damage only for shapes with conservative bounds.
+            if (not drag.background or drag.background.stamp is None
+                    or drag.plan.geometry != self.board._geometry()
+                    or any(not isinstance(item, ShapeItem) or item.group_clip
+                           or item.crop or item.angle for item in self.objects)):
+                return False
+            pw = drag.plan.geometry[2]
+            pad = max(40, ceil(3 * max(i.outline_padding for i in self.objects) * pw) + 2)
+            return self._queue_translation(drag, old, pad)
+        if len(self.objects) != 1 or drag.action != "move":
+            return False
+        item, = self.objects  # Toolbar grip moves have no direct hit.
+        if (not isinstance(item, (ImageItem, ShapeItem, TableItem)) or item.group_clip
+                or drag.plan.geometry != self.board._geometry()):
+            return False
+        _, _, pw, ph = drag.plan.geometry
+        # Allow for crop grips, the rotation handle and thick arrowheads.
+        pad = 10
+        if isinstance(item, ShapeItem):
+            pad = max(32, ceil(3 * item.outline_padding * pw) + 2)
+        elif isinstance(item, TableItem):
+            # Table strokes are measured in thousandths of the page width.
+            # Include half the thickest possible line, even when zoomed in.
+            pad = max(pad, ceil(MAX_TABLE_LINE_WIDTH * pw / 2000) + 2)
+        return self._queue_translation(drag, old, pad)
+
+    def _queue_translation(self, drag, old, pad):
+        _, _, pw, ph = drag.plan.geometry
+        x, y, w, h = drag.start_rect
+        width, height = self.board._size()
+        new = drag.transform
+        left = max(0, floor(x + min(old.dx, new.dx) * pw) - pad)
+        top = max(0, floor(y + min(old.dy, new.dy) * ph) - pad)
+        right = min(width, ceil(x + w + max(old.dx, new.dx) * pw) + pad)
+        bottom = min(height, ceil(y + h + max(old.dy, new.dy) * ph) + pad)
+        if left < right and top < bottom:
+            self.board.queue_draw_area(left, top, right - left, bottom - top)
+        return True
 
     def preview(self):
         if self.crop_change is not None:
@@ -611,6 +672,7 @@ class PointerSelection:
         if not drag:
             return
         self.move(dx, dy, snap, final=True)
+        drag.background = None
         if self.board.trash and drag.action in ("move", "group"):
             target = self.board.trash.drop()
             if target:
@@ -638,6 +700,8 @@ class PointerSelection:
             selected.update(item for item in self.board.visible_items()
                             if _in_marquee(item, geometry, box))
             self.select(self.objects | selected if drag.shift else selected)
+            if self.board.on_marquee:
+                self.board.on_marquee(box)
         elif not drag.moving and drag.hit:
             if drag.shift:
                 self.select(self.objects ^ self.expand_groups((drag.hit,)))
@@ -656,6 +720,7 @@ class PointerSelection:
     def cancel(self):
         drag, self.drag = self.drag, None
         if drag:
+            drag.background = None
             if self.board.trash:
                 self.board.trash.reset()
             if drag.plan and drag.plan.pens:

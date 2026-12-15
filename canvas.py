@@ -15,6 +15,7 @@ gi.require_version("Gdk", "3.0")
 from gi.repository import Gdk, Gtk
 from inkfragments import BrushErase, brush_erase
 from wheelinput import WheelInput
+from touchkeyboard import finger_gesture
 from codeitem import block_metrics, code_reader, effective_theme
 from imagecrop import GroupFrame, ImageCrop, clip_rect
 from lineitem import LineItem, head_size
@@ -571,6 +572,44 @@ class StrokeSweep:
             self.board._invalidate()
 
 
+def _reserve_drag_pixels(size):
+    # Prepare raw memory only. ctypes releases the GIL while the OS backs
+    # these pages. All Cairo and GTK work stays on the drawing thread.
+    import ctypes
+    import mmap
+    data = mmap.mmap(-1, size)
+    ctypes.memset(ctypes.addressof(ctypes.c_char.from_buffer(data)), 0, size)
+    return data
+
+
+class _DragLayer:
+    """One temporary backing image for the current drag only."""
+    _pool = None
+
+    def __init__(self, width, height, scale):
+        from concurrent.futures import ThreadPoolExecutor
+        if _DragLayer._pool is None:
+            _DragLayer._pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix="drag-buffer")
+        self.spec = width, height, scale
+        self.pending = self._pool.submit(_reserve_drag_pixels, width * height * 4)
+        from weakref import finalize
+        finalize(self, self.pending.cancel)
+        self.image = self.stamp = None
+        self.first = 0
+
+    def ready(self):
+        if self.pending is not None and self.pending.done():
+            task, self.pending = self.pending, None
+            width, height, scale = self.spec
+            try:
+                self.image = cairo.ImageSurface.create_for_data(
+                    task.result(), cairo.FORMAT_ARGB32, width, height)
+                self.image.set_device_scale(scale, scale)
+            except (MemoryError, OSError, ImportError, cairo.Error):
+                self.image = None
+        return self.image is not None
+
+
 class BoardCanvas(Gtk.DrawingArea):
     MIN_ZOOM = 0.5
     MAX_ZOOM = 10.0
@@ -580,6 +619,8 @@ class BoardCanvas(Gtk.DrawingArea):
         self._changed = on_change
         self._on_stroke = on_stroke
         self._on_page_press = on_page_press
+        self.edge_tap = self._edge_action = None
+        self._dismiss_press = None
         self._on_size_scroll = on_size_scroll
         self._wheel = WheelInput()
         self._page = None
@@ -592,6 +633,7 @@ class BoardCanvas(Gtk.DrawingArea):
         self._cache = None
         self._cache_spec = None
         self._under = {}
+        self._web_stills = {}
         self.zoom = 1.0
         self._imported_page = False
         self.scroll_cue = Gtk.DrawingArea(width_request=14)
@@ -625,10 +667,12 @@ class BoardCanvas(Gtk.DrawingArea):
         self._last_text_click = None
         self._text_tool = False
         self._items = None
+        self._linked_items = ()
         self._text_drag = None
         self._hover_cursor = "text"
         self.pan_tool = False
         self.snap_rotation = False
+        self.tool_widths = {}
         self.line_ink = None
         self.line_style = None
         self.line_draft = None
@@ -640,6 +684,7 @@ class BoardCanvas(Gtk.DrawingArea):
         self.code_pan = self.code_thumb_drag = None
         self.code_origin = self.code_preview = None
         self.on_new_code = self.on_edit_code = self.on_edit_calculator = None
+        self.on_page_link = self.on_open_link = None
         self.calculator_frame = None
         self.shape_kind = self.shape_fill = None
         self.placement_press = None
@@ -650,6 +695,8 @@ class BoardCanvas(Gtk.DrawingArea):
         self._pointer_tool = False
         self.crop = None
         self.on_selection = None
+        self.on_marquee = None
+        self.clock_frame = None
         self._selection = PointerSelection(self)
 
         self.set_hexpand(True)
@@ -691,9 +738,11 @@ class BoardCanvas(Gtk.DrawingArea):
         self.code_positions = code_positions if code_positions is not None else {}
         self._imported_page = imported
         self._page, self._strokes = surface, strokes
+        self._web_stills.clear()
         self._paint_grid = paint_grid
         self._has_ink = None
         self._items = None
+        self._linked_items = ()
         self.select_text(None)
         self._last_text_click = None
         self.fit()
@@ -1053,6 +1102,8 @@ class BoardCanvas(Gtk.DrawingArea):
         return True
 
     def clear_selection(self):
+        if self.on_marquee:
+            self.on_marquee(None)
         if not self.selected_objects and not self._selection.drag:
             return False
         self._selection.cancel()
@@ -1124,6 +1175,11 @@ class BoardCanvas(Gtk.DrawingArea):
     def visible_items(self):
         if self._items is None:
             self._items = visible_page_items(self._strokes)
+            self._linked_items = tuple(item for item in self._items if
+                                       (isinstance(item, TextItem) and any(s.link for s in item.spans))
+                                       or (isinstance(item, ImageItem) and item.links))
+            if self._web_stills:
+                self._web_stills = {item: data for item, data in self._web_stills.items() if item in self._items}
         return self._items
 
     def _visible_texts(self):
@@ -1168,6 +1224,7 @@ class BoardCanvas(Gtk.DrawingArea):
         if before is None or after is None:
             self._cache = None
         self._items = None
+        self._linked_items = ()
         if self._pointer_tool and before in self.selected_objects:
             self._selection.select((after,) if after else ())
         elif self._text_tool:
@@ -1197,6 +1254,7 @@ class BoardCanvas(Gtk.DrawingArea):
         self._cancel_ink()
         self._has_ink = None
         self._items = None
+        self._linked_items = ()
         self._selection.restore()
         if self.selected_text:
             selection = next((item for item in self._visible_texts()
@@ -1264,7 +1322,8 @@ class BoardCanvas(Gtk.DrawingArea):
         targets = {op for op in self._visible_operations() if not op.eraser}
         targets.update(self.visible_items())
         self._strokes.append(RemovedStrokes(frozenset(targets)))
-        self._items = ()
+        self._items = self._linked_items = ()
+        self._web_stills.clear()
         self.select_text(None)
         self._has_ink = False
         self._invalidate()
@@ -1275,6 +1334,24 @@ class BoardCanvas(Gtk.DrawingArea):
     def _realized(self, widget):
         self.get_window().set_event_compression(False)
         self._cursor()
+
+    def _link_at(self, hit, x, y):
+        geometry = self._geometry()
+        ox, oy, pw, ph = geometry
+        if not (ox <= x <= ox + pw and oy <= y <= oy + ph):
+            return None
+        if isinstance(hit, (TextItem, ImageItem)):
+            return hit.link_at(x, y, geometry)
+        if hit is None and self.on_page_link:
+            return self.on_page_link(x, y, geometry)
+        return None
+
+    def _over_link(self, x, y):
+        # Run the more expensive layer/ink hit test only over a possible link.
+        self.visible_items()
+        if self._link_at(None, x, y) or any(self._link_at(item, x, y) for item in self._linked_items):
+            return self._link_at(self.top_hit(x, y), x, y)
+        return None
 
     def _text_hover(self, widget, event):
         if self._pointer_tool and self._page is not None and self._pan_start is None:
@@ -1291,7 +1368,14 @@ class BoardCanvas(Gtk.DrawingArea):
                     part = edge
             if self._selection.drag and self._selection.drag.moving:
                 part = self._selection.drag.action
+            if self.clock_frame:
+                hit = self.clock_frame.hit(event.x, event.y)
+                if hit:
+                    part = hit[1]
             name = "ns-resize" if part in ("n", "s") else TEXT_CURSORS.get(part, "move" if part == "move" else "default")
+            if (part in (None, "body") and not self._selection.drag
+                    and self.on_open_link and self._over_link(event.x, event.y)):
+                name = "pointer"
             if name != self._hover_cursor:
                 self._hover_cursor = name
                 self._cursor()
@@ -1638,6 +1722,8 @@ class BoardCanvas(Gtk.DrawingArea):
         return True
 
     def _invalidate(self, *, keep_ink=False):
+        if self._selection.drag:
+            self._selection.drag.background = None
         self.scroll_cue.queue_draw()
         if self.on_park_view_changed:
             self.on_park_view_changed()
@@ -1971,13 +2057,163 @@ class BoardCanvas(Gtk.DrawingArea):
             self.playback_layer.queue_draw_area(x, y, w, h)
 
     def _draw(self, widget, cr):
-        self._paint_page(cr)
-        self.paint_content(cr, self.visible_items())
+        items = self.visible_items()
+        drag = self._selection.drag
+        base = self._group_background(drag, items) if drag else None
+        if base is None:
+            self._paint_page(cr)
+        else:
+            image, first = base
+            cr.set_source_surface(image)
+            cr.paint()
+            items = items[first:]
+        self.paint_content(cr, items, screen=True)
         if self.parking:
             self.parking.paint_target(cr)
+        if self.clock_frame:
+            self.clock_frame.paint(cr)
         return True
 
-    def paint_content(self, cr, items):
+    def _group_background(self, drag, items):
+        # Cache only layers below the first moving object. Repaint intervening
+        # objects and all foreground ink in their original stacking order.
+        if (not drag.moving or drag.action not in ("group", "move") or not drag.plan
+                or len(drag.plan.items) + len(drag.plan.pens) < 2 or self._page is None
+                or self._active or self._sweep or self.crop or self.calculator_frame
+                or self.editing_code or self.editing_text or self._text_drag
+                or self.playback_layer is not None or self._pan_start is not None
+                or self._pinch.is_recognized() or self._geometry() != drag.plan.geometry):
+            return None
+        scale = self.get_scale_factor()
+        w, h = (v * scale for v in self._size())
+        if min(w, h) <= 0 or max(w, h) > 8192 or w*h > 8_388_608:
+            return None
+        selected = self._selection.objects
+        if (not selected.issuperset(drag.plan.items)
+                or any(pen not in selected for _, pen, _ in drag.plan.pens)):
+            return None
+        layer = drag.background
+        if layer is None or layer.spec != (w, h, scale):
+            drag.background = None
+            try:
+                drag.background = _DragLayer(w, h, scale)
+            except (MemoryError, cairo.Error):
+                return None
+            return None
+        if not layer.ready():
+            return None
+        self._ensure_cache()
+        # Web snapshots can refresh in place without replacing their item.
+        revisions = tuple(getattr(i.key, 'frame_revision', None)
+                          for i in items if isinstance(i, WebItem))
+        stamp = (self._page, self._dark, self._paint_grid, self._cache,
+                 items, revisions, tuple(self.code_positions.items()))
+        if layer.stamp != stamp:
+            if drag.plan.pens:
+                # Each underlay is painted together with the next item above it.
+                # Stop before the first moving stroke or item, whichever comes
+                # first in visual order (which can differ from eraser history).
+                layer.first = 0
+                for obj in visible_layers(self._strokes):
+                    if obj in selected:
+                        break
+                    if not isinstance(obj, Stroke):
+                        layer.first += 1
+                else:
+                    return None
+            else:
+                if drag.plan.items[0] not in items:
+                    return None
+                layer.first = items.index(drag.plan.items[0])
+            try:
+                ctx = cairo.Context(layer.image)
+                self._paint_page(ctx)
+                self.paint_content(ctx, items[:layer.first], screen=True, base_only=True)
+            except (MemoryError, cairo.Error):
+                drag.background = None
+                return None
+            layer.stamp = stamp
+        return layer.image, layer.first
+
+    def _paint_web_drag(self, cr, geometry, item, drag):
+        # Only translate the inactive frame under a single finger. Live video
+        # uses a separate compositor and never goes through this shortcut.
+        if (not drag or drag.action != "move" or not drag.moving
+                or len(self.selected_objects) != 1 or self.crop or self.calculator_frame
+                or self.playback_layer is not None or item.crop or item.group_clip
+                or item.group_id or item.flip_x or item.flip_y or not hasattr(item.key, "frame_revision")):
+            return False
+        x, y, w, h = item.rect(geometry)
+        scale = self.get_scale_factor()
+        width, height = round(w * scale), round(h * scale)
+        if min(width, height) < 1 or max(width, height) > 8192 or width * height > 4_194_304:
+            return False
+        # One disposable surface per gesture, 16 MiB maximum. Asynchronous
+        # captures can refresh the same source buffer in place.
+        key = (item.surface, item.key.frame_revision, width, height, scale)
+        if not drag.web_preview or drag.web_preview[0] != key:
+            drag.web_preview = None
+            try:
+                image = cairo.ImageSurface(cairo.FORMAT_ARGB32, width, height)
+                image.set_device_scale(scale, scale)
+                preview = cairo.Context(image)
+                preview.scale(width / scale / item.surface.get_width(),
+                              height / scale / item.surface.get_height())
+                preview.set_source_surface(item.surface)
+                preview.paint()
+            except (MemoryError, cairo.Error):
+                return False
+            drag.web_preview = key, image
+        cr.save()
+        cr.rectangle(*geometry)
+        cr.clip()
+        cr.set_source_surface(drag.web_preview[1], round(x * scale) / scale, round(y * scale) / scale)
+        cr.paint()
+        cr.restore()
+        return True
+
+    def _paint_web_still(self, cr, geometry, item):
+        # A full board repaint otherwise filters every 2400x1500 captured page
+        # again, even when the only change is moving an unrelated object.
+        if (self.crop or self._pan_start is not None or self._pinch.is_recognized() or item.group_clip
+                or not hasattr(item.key, "frame_revision")):
+            return False
+        scale = self.get_scale_factor()
+        stamp = geometry, scale, item.key.frame_revision
+        entry = self._web_stills.get(item)
+        if not entry or entry[0] != stamp:
+            self._web_stills.pop(item, None)
+            if len(self._web_stills) >= 8:
+                return False
+            x, y, w, h = item.rect(geometry)
+            # Let Cairo service small ink damage without creating a new cache.
+            left, top, right, bottom = cr.clip_extents()
+            if min(right, x+w)-max(left, x) < w/2 or min(bottom, y+h)-max(top, y) < h/2:
+                return False
+            ix, iy = floor(x*scale), floor(y*scale)
+            width, height = ceil((x+w)*scale)-ix, ceil((y+h)*scale)-iy
+            # Never evict another visible frame to insert a new one. Steady
+            # over-budget pages should not churn through allocations.
+            used = sum(im.get_width()*im.get_height() for _, im, _, _ in self._web_stills.values())
+            if min(width, height) < 1 or max(width, height) > 8192 or used + width*height > 4_194_304:
+                return False
+            try:
+                image = cairo.ImageSurface(cairo.FORMAT_ARGB32, width, height)
+                image.set_device_scale(scale, scale)
+                preview = cairo.Context(image)
+                preview.translate(-ix/scale, -iy/scale)
+                item.paint(preview, geometry)
+            except (MemoryError, cairo.Error):
+                return False
+            entry = self._web_stills[item] = stamp, image, ix/scale, iy/scale
+        _, image, x, y = entry
+        cr.save()
+        cr.set_source_surface(image, x, y)
+        cr.paint()
+        cr.restore()
+        return True
+
+    def paint_content(self, cr, items, *, screen=False, base_only=False):
         self._ensure_cache()
         erasing = self._active is not None and self._active.eraser
         if erasing:
@@ -2041,12 +2277,21 @@ class BoardCanvas(Gtk.DrawingArea):
                     cr.paint()
                 elif reading:
                     visible.paint(cr, geometry, reading=reading)
+                elif isinstance(visible, WebItem):
+                    if visible is item:
+                        cached = screen and self._paint_web_still(cr, geometry, item)
+                    else:
+                        cached = self._paint_web_drag(cr, geometry, visible, selection_drag)
+                    if not cached:
+                        visible.paint(cr, geometry)
                 else:
                     visible.paint(cr, geometry)
                 if isinstance(item, CodeItem) and visible is item:
                     self._paint_code_thumb(cr, item, geometry)
                 if visible.group_clip:
                     cr.restore()
+        if base_only:
+            return
         if self._active:
             # Preview on a temporary ink layer limited to GTK's dirty rectangle.
             cr.push_group_with_content(cairo.CONTENT_COLOR_ALPHA)
@@ -2102,10 +2347,18 @@ class BoardCanvas(Gtk.DrawingArea):
                              ceil(max(xs) - min(xs)) + 2 * pad + 1,
                              ceil(max(ys) - min(ys)) + 2 * pad + 1)
 
-    def _begin(self, gesture, x, y):
+    def _begin(self, gesture, x, y, *, resumed=False):
         if self._resize_tick:
             self._resize_brush_cursor(self._eraser_width if self._erasing else self._width, animate=False)
-        touch = gesture and gesture.get_current_sequence() is not None
+        touch = finger_gesture(gesture)
+        if self.clock_frame and self.clock_frame.begin(x, y, touch):
+            self.grab_focus()
+            return
+        if self.edge_tap and not resumed and touch:
+            self._edge_action = self.edge_tap(x, y)
+            if self._edge_action:
+                self._dismiss_press = (x, y)
+                return
         if (self._page is not None and self._pan_start is None and not self.editing_text
                 and not self.place_at and self._grab_code_thumb(x, y, touch)):
             return
@@ -2122,8 +2375,11 @@ class BoardCanvas(Gtk.DrawingArea):
             return
         ox, oy, w, h = self._geometry()
         on_page = ox <= x <= ox + w and oy <= y <= oy + h
-        if on_page and self._on_page_press:
-            self._on_page_press()
+        if on_page and self._on_page_press and self._on_page_press():
+            # A tap outside a transient page picker dismisses it without a mark.
+            # If this becomes a drag, start from the original contact point.
+            self._dismiss_press = (x, y)
+            return
         if self.editing_text:
             self._last_text_click = None
             if self.on_finish_text:
@@ -2185,7 +2441,8 @@ class BoardCanvas(Gtk.DrawingArea):
                     style = "plain"
             if style:
                 rgb, opacity = self.line_ink or (self._color, self._opacity)
-                self.line_draft = LineItem(((x-ox)/w, (y-oy)/h), (0, 0), self._width/w,
+                width = self.tool_widths.get(style, self._width)
+                self.line_draft = LineItem(((x-ox)/w, (y-oy)/h), (0, 0), width/w,
                                            rgb, opacity, style)
                 return
             self._origin = self._raw = x, y
@@ -2234,6 +2491,15 @@ class BoardCanvas(Gtk.DrawingArea):
         return self._modifier(gesture, Gdk.ModifierType.SHIFT_MASK)
 
     def _move(self, gesture, dx, dy):
+        if self.clock_frame and self.clock_frame.drag:
+            self.clock_frame.move(dx, dy)
+            return
+        if self._dismiss_press:
+            if not self.drag_check_threshold(0, 0, round(dx), round(dy)):
+                return
+            point, self._dismiss_press = self._dismiss_press, None
+            self._edge_action = None
+            self._begin(gesture, *point, resumed=True)
         if self.code_thumb_drag:
             item, thumb = self.code_thumb_drag
             position = thumb.offset + dy * thumb.maximum / thumb.travel
@@ -2324,7 +2590,7 @@ class BoardCanvas(Gtk.DrawingArea):
         overlap.flush()
         return bool(bytes(overlap.get_data()).strip(b"\x00"))
 
-    def _text_click(self, drag):
+    def _text_click(self, drag, *, touch=False):
         if drag.action == "deselect":
             self.select_text(None)
             return
@@ -2337,7 +2603,7 @@ class BoardCanvas(Gtk.DrawingArea):
         if drag.action != "body":
             self._last_text_click = None
             return
-        self._text_body_click(drag.item, drag.origin)
+        self._text_body_click(drag.item, drag.origin, touch=touch)
 
     def last_tap_on(self, item):
         return self._last_text_click is not None and self._last_text_click[2] is item
@@ -2345,22 +2611,28 @@ class BoardCanvas(Gtk.DrawingArea):
     def last_tapped_cell(self, item):
         return self._last_text_click[3] if self.last_tap_on(item) else None
 
-    def _is_repeat_click(self, item, origin, cell, touch):
+    def _is_repeat_click(self, item, origin, cell, touch, stamp):
         last = self._last_text_click
         if not self.last_tap_on(item) or last[3] != cell:
             return False
         settings = self.get_settings()
-        delay = settings.get_property("gtk-double-click-time") / 1000
+        delay = settings.get_property("gtk-double-click-time")
         distance = settings.get_property("gtk-double-click-distance")
-        if touch and cell is not None:
-            # A finger can land less precisely but must stay in the same cell.
+        # Slow frames can separate or bunch up taps in GTK's event queue.
+        # GDK timestamps are unsigned 32-bit milliseconds. Use the local
+        # clock only for mouse clicks or events without a device time.
+        elapsed = ((stamp - last[4]) & 0xffffffff if stamp and last[4]
+                   else (monotonic() - last[0]) * 1000)
+        if touch:
+            # The identity and (for tables) cell check above still applies.
             distance = max(distance, 16)
-        return monotonic()-last[0] <= delay and max(abs(a-b) for a, b in zip(origin, last[1])) <= distance
+        return elapsed <= delay and max(abs(a-b) for a, b in zip(origin, last[1])) <= distance
 
     def _text_body_click(self, item, origin, *, touch=False):
         cell = item.cell_at(origin, self._geometry()) if isinstance(item, TableItem) else None
-        if not self._is_repeat_click(item, origin, cell, touch):
-            self._last_text_click = monotonic(), origin, item, cell
+        stamp = Gtk.get_current_event_time() if touch else 0
+        if not self._is_repeat_click(item, origin, cell, touch, stamp):
+            self._last_text_click = monotonic(), origin, item, cell, stamp
             return
         self._last_text_click = None
         if cell is not None:
@@ -2375,6 +2647,17 @@ class BoardCanvas(Gtk.DrawingArea):
             self.on_edit_text(item, ((origin[0] - x) / w, (origin[1] - y) / h))
 
     def _end(self, gesture, dx, dy):
+        if self.clock_frame and self.clock_frame.drag:
+            self.clock_frame.move(dx, dy)
+            self.clock_frame.drag = None
+            return
+        if self._dismiss_press:
+            self._move(gesture, dx, dy)
+            self._dismiss_press = None
+            if self._edge_action:
+                action, self._edge_action = self._edge_action, None
+                action()
+                return
         if self.code_thumb_drag:
             self._move(gesture, dx, dy)
             self.code_thumb_drag = None
@@ -2408,8 +2691,9 @@ class BoardCanvas(Gtk.DrawingArea):
                 if self.place_at:
                     self.place_at(point)
                 else:
+                    width = self.tool_widths.get(self.shape_kind, self._width)
                     item = ShapeItem.at_point(self.shape_kind, point, self._geometry(),
-                                              self._color, self._width, self._opacity, self.shape_fill)
+                                              self._color, width, self._opacity, self.shape_fill)
                     self.on_shape_created()
                     self.insert_items((item,))
             return
@@ -2423,12 +2707,20 @@ class BoardCanvas(Gtk.DrawingArea):
         if self._selection.drag:
             drag = self._selection.drag
             self._selection.end(dx, dy, self.snap_rotation or self._shift_held(gesture))
+            # Wait for release so a drag, pinch, resize or Shift-selection
+            # never navigates. The Text tool keeps its usual editing gestures.
+            if (self.on_open_link and not drag.shift and not drag.moving
+                    and drag.action in ("move", "marquee", "group")
+                    and (uri := self._link_at(drag.hit, *drag.origin))):
+                self._last_text_click = None
+                self.on_open_link(uri)
+                return
             if (len(self.selected_objects) == 1 and not self.is_grouped_selection() and not drag.shift and not drag.moving
                     and drag.action in ("move", "cells")
                     and (isinstance(drag.hit, (CodeItem, WebItem, TableItem)) or
                          isinstance(drag.hit, TextItem) and drag.hit is self.selected_text)):
                 self._text_body_click(drag.hit, drag.origin,
-                                      touch=gesture is not None and gesture.get_current_sequence() is not None)
+                                      touch=finger_gesture(gesture))
             else:
                 self._last_text_click = None
             return
@@ -2442,7 +2734,7 @@ class BoardCanvas(Gtk.DrawingArea):
                 elif drag.preview:
                     self.commit_text_item(drag.item, drag.preview)
             else:
-                self._text_click(drag)
+                self._text_click(drag, touch=finger_gesture(gesture))
             if drag.moving and self.on_selection:
                 self.on_selection()
             return
@@ -2492,8 +2784,13 @@ class BoardCanvas(Gtk.DrawingArea):
         if stroke.eraser:
             self._invalidate()
         elif refined:
-            # The screen may still show the live path anywhere along this stroke.
-            self.queue_draw()
+            # Smoothing moves each point by at most one original sample
+            # pixel. Include that margin even if zoom changed mid-stroke.
+            geometry = self._geometry()
+            left, top, right, bottom = self._ink_bounds(stroke, geometry)
+            pad = ceil(stroke.sample_scale * geometry[2]) + 1
+            self.queue_draw_area(floor(left)-pad, floor(top)-pad,
+                                 ceil(right)-floor(left)+2*pad, ceil(bottom)-floor(top)+2*pad)
         if self._on_stroke:
             self._on_stroke()
         self._changed()
@@ -2555,6 +2852,9 @@ class BoardCanvas(Gtk.DrawingArea):
                 self.on_placement_canceled()
 
     def _cancel_ink(self):
+        if self.clock_frame:
+            self.clock_frame.cancel()
+        self._edge_action = self._dismiss_press = None
         if self.code_thumb_drag:
             self.code_thumb_drag = None
             self.queue_draw()

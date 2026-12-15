@@ -9,7 +9,8 @@ gi.require_version("Gtk", "3.0")
 gi.require_version("Gdk", "3.0")
 from gi.repository import Gdk, GLib, GObject, Gtk
 
-from movegrip import TOOL_SIZE, move_handle, size_buttons, toolbar_side
+from touchkeyboard import finger, finger_gesture, is_cursor_handle
+from movegrip import HandleTouch, TOOL_SIZE, move_handle, size_buttons, toolbar_side
 from calculatorframe import CalculatorFrame, transformed
 from pageitems import CalculatorItem, ItemChange, WebItem, WebKey
 from preferences import DESMOS_VERSIONS
@@ -19,6 +20,7 @@ else:
     from webkitengine import create_engine
 from imagecrop import clip_rect
 from webzoom import MAX_NATIVE_EDGE, Magnifier, visible_rect
+from hyperlinks import safe_url
 from webbar import HOME, WebBar, is_web_url
 
 LOAD_ERROR = "Unable to connect to Desmos. Check your internet connection."
@@ -58,11 +60,17 @@ class CalculatorEditor:
         self.positions = {}
         self.playback = set()
         self.media_layer = None
+        self.ink_pending = False
+        self.ink_damage = None
+        self.media_rects = ()
         self.media_order = ()
         self.board.on_web_view_changed = self.sync_playback
         self.overlay.connect("get-child-position", self._position)
         self.board.connect("size-allocate", lambda *_: self.reposition())
         self.press = self.drag = self.start = None
+        self.grip_offset = None
+        self.grip_touch = HandleTouch(window, self._begin_touch, self._move_touch, self._end_touch, self._cancel)
+        self.edge_tap = False
         self.controls = self.controls_host = None
         self.scaling = False
 
@@ -71,6 +79,7 @@ class CalculatorEditor:
         self.controls.get_style_context().add_class("shape-appearance")
         self.controls.get_style_context().add_class("floating")
         self.grip = move_handle("Move block")
+        self.grip_touch.watch(self.grip)
         self.controls.add(self.grip)
         self.zoom_tools = Gtk.Box()
         self.controls.add(self.zoom_tools)
@@ -100,12 +109,24 @@ class CalculatorEditor:
         self.more.set_tooltip_text("More controls")
         self.more.get_accessible().set_name("More controls")
         self.extra = Gtk.Popover.new(self.more)
+        self.keyboard_input = self.window.keyboard.watch(self.extra)
         self.overflow = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=5, margin=6)
         self.overflow.get_style_context().add_class("shape-appearance")
         self.extra.add(self.overflow)
         self.overflow.show()
         self.more.set_popover(self.extra)
         self.controls.pack_end(self.more, False, False, 0)
+        self.delete_button = Gtk.Button.new_from_icon_name("user-trash-symbolic", Gtk.IconSize.BUTTON)
+        self.delete_button.set_tooltip_text("Delete")
+        self.delete_button.get_accessible().set_name("Delete")
+        self.delete_button.connect("clicked", self._delete)
+        self.controls.pack_end(self.delete_button, False, False, 0)
+        # Immediate press feedback even when the web engine needs time to reflow.
+        feedback = Gtk.CssProvider()
+        feedback.load_from_data(b"* { transition: none; } *:active { background-color: alpha(currentColor, .2); }")
+        for button in (self.grip, self.pin_button, self.delete_button, self.more, *self.zoom_tools,
+                       *self.webbar.navigation, *self.webbar.extras):
+            button.get_style_context().add_provider(feedback, Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION + 1)
         # Give the floating strip its own event window for GTK tooltip lookup.
         self.controls_host = Gtk.EventBox()
         self.controls_host.set_no_show_all(True)
@@ -128,12 +149,13 @@ class CalculatorEditor:
             # system font even when either field moves into the overflow menu.
             self.control_side = side
             self.control_font.load_from_data(f"* {{ font-size: {side / TOOL_SIZE:.0%}; }}".encode())
-        size_buttons(side, self.grip, self.pin_button, self.more,
+        size_buttons(side, self.grip, self.pin_button, self.delete_button, self.more,
                      *self.zoom_tools, *web.navigation, *web.extras)
         groups = ((web.address, web, 1), (self.zoom_tools, self.controls, 1),
                   (web.navigation, web, 0), (web.extras, web, 2)) if browser else (
                   (self.zoom_tools, self.controls, 1), (self.version, self.controls, 3))
-        room = available - 10 - self.grip.get_preferred_width()[1] - self.pin_button.get_preferred_width()[1]
+        room = available - 10 - sum(button.get_preferred_width()[1]
+                                    for button in (self.grip, self.pin_button, self.delete_button))
         widths = [widget.get_preferred_width()[1] for widget, _, _ in groups]
         count = len(groups)
         if sum(widths) > room:
@@ -153,6 +175,14 @@ class CalculatorEditor:
             parent.reorder_child(widget, order if parent == inline else index-count)
         self.more.set_visible(count < len(groups))
 
+    def _delete(self, _):
+        # Match drag-to-trash, including playback cleanup and normal undo.
+        if self.active and not self.start:
+            item = self.item
+            self.finish(select=True)
+            if item in self.board.selected_objects:
+                self.board.delete_selection()
+
     def focus_address(self):
         entry = self.webbar.address
         if entry.get_parent() == self.overflow:
@@ -161,7 +191,7 @@ class CalculatorEditor:
         entry.select_region(0, -1)
 
     def _zoom(self, button, action):
-        if self.active:
+        if self.active and not self.start:
             self.start = self.item, action
             self._end(None, 0, 0)
 
@@ -183,10 +213,12 @@ class CalculatorEditor:
             self.drag.connect("drag-begin", self._begin)
             self.drag.connect("drag-update", self._update)
             self.drag.connect("drag-end", self._end)
-            self.drag.connect("cancel", self._cancel)
+            self.drag.connect("cancel", self._gesture_cancelled)
         return True
 
-    def insert(self, browser=False):
+    def insert(self, browser=False, *, uri=None):
+        if uri is not None and (not browser or not safe_url(uri)):
+            return
         window = self.window
         if window.importing or window.pending_page or not window.pages or not self._ensure_engine():
             return
@@ -198,6 +230,8 @@ class CalculatorEditor:
         placeholder(item.surface, "Loading page…" if browser else "Loading Desmos…")
         version = None if browser else window.prefs.desmos_version
         self.tabs[item.key] = self._new_tab(item, version)
+        if uri is not None:
+            self.tabs[item.key].uri = uri
         self.board.insert_items((item,))
         self.open(item, new=True)
 
@@ -277,6 +311,8 @@ class CalculatorEditor:
         if not new:
             self.window.remember_option(item.size_preference, item.uncropped_size)
         self.item, self.active = item, self.tabs[item.key]
+        if self.window.reports:
+            self.window.reports.note("Browser editing" if self.active.browser else "Desmos editing")
         self.end_playback(self.active)
         if self.media_order:
             self.overlay.reorder_overlay(self.active.host, len(self.media_order)+1)
@@ -296,14 +332,41 @@ class CalculatorEditor:
         if self.active:
             self.active.show()
 
+    def _misdirected_press(self, event):
+        # After moving a native child, a new finger press can still be
+        # delivered to the old input window. Only dismiss on the board,
+        # outside both the actual web rectangle and its control strip.
+        if (not self.active or self.start or self.grip_contact or not finger(event)
+                or self.extra.get_mapped() or not self.board.get_window()):
+            return False
+        _, left, top = self.board.get_window().get_origin()
+        x, y = event.x_root - left, event.y_root - top
+        w, h = self.board._size()
+        if not (0 <= x < w and 0 <= y < h):
+            return False
+        if self.item.contains(x, y, self.board._geometry()):
+            return False
+        strip = self.controls_host
+        at = strip.translate_coordinates(self.board, 0, 0)
+        if not at or (0 <= x-at[0] < strip.get_allocated_width()
+                      and 0 <= y-at[1] < strip.get_allocated_height()):
+            return False
+        self.finish()
+        return True
+
     def _outside(self, gesture, count, x, y):
         if self.active:
             event = gesture.get_last_event(gesture.get_current_sequence())
             target = Gtk.get_event_widget(event) if event else None
-            if target and (target == self.controls_host or target.is_ancestor(self.controls_host)
-                           or target == self.extra or target.is_ancestor(self.extra)):
+            if self.window.keyboard.owns(target) or is_cursor_handle(target):
                 return
-            if target and target != self.active.host and not target.is_ancestor(self.active.host):
+            if target and (target == self.extra or target.is_ancestor(self.extra)):
+                return
+            if target and (target == self.controls_host or target.is_ancestor(self.controls_host)
+                           or target == self.active.host or target.is_ancestor(self.active.host)):
+                self._misdirected_press(event)
+                return
+            if target:
                 if target == self.board:
                     point = self.window.translate_coordinates(self.board, round(x), round(y))
                     if point and self._action(gesture, *point):
@@ -313,12 +376,40 @@ class CalculatorEditor:
 
     def _action(self, gesture, x, y):
         if self.active and not self.item.contains(x, y, self.board._geometry()):
-            radius = 15 if gesture.get_current_sequence() is not None else 7
+            radius = 15 if finger_gesture(gesture) else 7
             return self.board.calculator_frame.action_at(x, y, radius)
+
+    @property
+    def grip_contact(self):
+        return self.grip_touch.sequence
+
+    def _gesture_cancelled(self, *_):
+        if self.grip_contact is None:
+            self._cancel()
+
+    def _begin_touch(self, widget, event):
+        if not self.active or self.start or self._misdirected_press(event):
+            return False
+        _, left, top = self.board.get_window().get_origin()
+        self.grip_origin = event.x_root, event.y_root
+        self._start_drag("move", event.x_root-left, event.y_root-top)
+        return True
+
+    def _move_touch(self, widget, event):
+        x, y = self.grip_origin
+        self._update(None, event.x_root-x, event.y_root-y)
+
+    def _end_touch(self, widget, event):
+        x, y = self.grip_origin
+        self._end(None, event.x_root-x, event.y_root-y)
 
     def _begin(self, gesture, x, y):
         event = gesture.get_last_event(gesture.get_current_sequence())
         target = Gtk.get_event_widget(event) if event else None
+        if (self.grip_contact is not None or
+                (target == self.grip and event.type == Gdk.EventType.TOUCH_BEGIN)):
+            gesture.set_state(Gtk.EventSequenceState.DENIED)
+            return
         if self.active and target == self.grip:
             action = "move"
         elif target == self.board:
@@ -329,8 +420,22 @@ class CalculatorEditor:
             gesture.set_state(Gtk.EventSequenceState.DENIED)
             return
         gesture.set_state(Gtk.EventSequenceState.CLAIMED)
+        self._start_drag(action, x, y, edge_tap=target == self.board and finger_gesture(gesture))
+
+    def _start_drag(self, action, x, y, *, edge_tap=False):
         self.start = self.item, action
         self.move_origin = x, y
+        # The touch halo outside the frame doubles as a dismissal target.
+        # Wait for real motion before starting expensive live resize work.
+        self.edge_tap = edge_tap
+        if edge_tap:
+            return
+        if action == "move":
+            self.grip.set_state_flags(Gtk.StateFlags.ACTIVE, False)
+            at = self.controls_host.translate_coordinates(self.board, 0, 0)
+            if at:
+                left, top, *_ = self.item.rect(self.board._geometry())
+                self.grip_offset = at[0] - left, at[1] - top
         if self.active.browser and action in ("n", "s", "e", "w", "nw", "ne", "sw", "se"):
             # Keep the media surface mapped. A WebKit snapshot or a stream of
             # video reallocations during the drag can stall the web process.
@@ -369,14 +474,25 @@ class CalculatorEditor:
             self.board.queue_draw()
 
     def _update(self, gesture, dx, dy, *, final=False):
-        if not self.start:
+        if not self.start or (gesture is not None and self.grip_contact is not None):
             return
         initial, action = self.start
+        if self.edge_tap:
+            if not self.board.drag_check_threshold(0, 0, round(dx), round(dy)):
+                return
+            self._start_drag(action, *self.move_origin)
         if action == "move":
             self.board.trash.track(self.move_origin, dx, dy, item=initial)
+            # Follow the finger immediately. Only commit moves that passed
+            # the same threshold as the other objects at least once.
+            if final and not self.board.trash.active:
+                return
         geo = self.board._geometry()
         draft = transformed(initial, geo, action, dx, dy, preview=not final)
         if self._fits(draft, geo):
+            if action == "move" and not final:
+                if draft.viewport(geo)[0] == self.item.viewport(geo)[0]:
+                    return
             self.item = self.board.calculator_frame.item = draft
             if self.scaling:
                 if self.active.browser:
@@ -389,19 +505,38 @@ class CalculatorEditor:
                         rect = visible_rect(rect, self.board._size()) or (-1, -1, 1, 1)
                     self.positions[self.active.host] = rect
                 self.overlay.queue_allocate()
+            elif action == "move" and not final:
+                # Translation does not change toolbar size or overflow groups.
+                self._place(self.active, draft)
             else:
                 self.reposition()
             self.board.queue_draw()
 
+    def _release_grip(self):
+        self.grip_touch.reset()
+        self.grip.unset_state_flags(Gtk.StateFlags.ACTIVE)
+        self.grip_offset = None
+        self.overlay.queue_allocate()
+
     def _end(self, gesture, dx, dy):
-        if not self.start:
+        if not self.start or (gesture is not None and self.grip_contact is not None):
             return
         self._update(gesture, dx, dy, final=True)
-        initial, action = self.start
-        if action == "move" and (target := self.board.trash.drop()):
-            self.finish(select=True)
-            target()
+        if self.edge_tap:
+            self.start = None
+            self.edge_tap = False
+            self.finish()
             return
+        initial, action = self.start
+        if action == "move":
+            if not self.board.trash.active:
+                self._cancel()
+                return
+            if target := self.board.trash.drop():
+                self.finish(select=True)
+                target()
+                return
+            self._release_grip()
         self.start = None
         self._end_preview()
         if (initial.viewport(self.board._geometry()) != self.item.viewport(self.board._geometry())
@@ -414,8 +549,10 @@ class CalculatorEditor:
             self.active.view.grab_focus()
 
     def _cancel(self, *_):
+        self.edge_tap = False
         if self.start:
             if self.start[1] == "move":
+                self._release_grip()
                 self.board.trash.reset()
             self.item = self.board.calculator_frame.item = self.start[0]
             self.start = None
@@ -438,14 +575,14 @@ class CalculatorEditor:
                 block_width = round(self.item.rect(self.board._geometry())[2])
                 width = min(self.board._size()[0], max(width, min(640, block_width)))
             allocation.width, allocation.height = width, size.height
-            allocation.x, allocation.y = self.board.calculator_frame.strip(width, size.height)
+            allocation.x, allocation.y = self.board.calculator_frame.strip(width, size.height, self.grip_offset)
             return True
         if child not in self.positions:
             return False
         allocation.x, allocation.y, allocation.width, allocation.height = self.positions[child]
         return True
 
-    def _draw_media_layer(self, widget, cr):
+    def _draw_media_layer(self, widget, cr, damage=None):
         # A live WebView sits above the normal canvas. Restore only what
         # belongs above it, once per pixel even where two videos overlap.
         items = self.board.visible_items()
@@ -459,7 +596,19 @@ class CalculatorEditor:
                 continue
             area = cairo.Region(cairo.RectangleInt(*self.positions[tab.host]))
             area.subtract(covered)
-            if area.is_empty():
+            if damage is not None:
+                # Test only the exposed part, but repaint that entire part:
+                # a native upload replaces all pixels, including clear ones.
+                dirty = area.copy()
+                dirty.intersect(damage)
+                if dirty.is_empty():
+                    covered.union(area)
+                    continue
+            if getattr(tab.web, "direct", False) is True and tab.web.paint_overlay(
+                    self.positions[tab.host], items[index+1:], area):
+                covered.union(area)
+                continue
+            if cr is None or area.is_empty():
                 continue
             covered.union(area)
             cr.save()
@@ -472,13 +621,57 @@ class CalculatorEditor:
             cr.restore()
         return True
 
+    # A GtkOverlay child can cover the native HWND even if it is
+    # transparent to GTK. In native mode, invalidate without showing it.
+    def queue_draw(self, *_):
+        self.ink_damage = None  # Full redraw supersedes all queued damage.
+        self._schedule_ink()
+
+    def queue_draw_area(self, x, y, width, height):
+        if width <= 0 or height <= 0:
+            return
+        if not self.ink_pending:
+            self.ink_damage = cairo.Region()
+        if self.ink_damage is not None:
+            self.ink_damage.union(cairo.RectangleInt(x, y, width, height))
+            if self.ink_damage.num_rectangles() > 32:
+                self.ink_damage = cairo.Region(self.ink_damage.get_extents())
+        self._schedule_ink()
+
+    def _schedule_ink(self):
+        if not self.ink_pending:
+            self.ink_pending = True
+            GLib.idle_add(self._upload_ink, priority=GLib.PRIORITY_HIGH_IDLE)
+
+    def _upload_ink(self):
+        self.ink_pending = False
+        damage, self.ink_damage = self.ink_damage, None
+        if self.board.playback_layer is self:
+            self._draw_media_layer(None, None, damage)
+        return False
+
     def _stack_media(self, order):
+        rects = tuple(self.positions[tab.host] for tab in order)
+        moved = rects != self.media_rects
+        self.media_rects = rects
         if self.media_order == order:
+            if moved and self.board.playback_layer is self:
+                # A moved video can uncover another video's ink.
+                self.queue_draw()
             return
         self.media_order = order
         if not order:
             self.board.playback_layer = None
-            self.media_layer.hide()
+            if self.media_layer is not None:
+                self.media_layer.hide()
+            return
+        if all(getattr(tab.web, "direct", False) is True for tab in order):
+            if self.media_layer is not None:
+                self.media_layer.hide()
+            for tab in reversed(order):
+                self.overlay.reorder_overlay(tab.host, 0)
+            self.board.playback_layer = self
+            self.queue_draw()
             return
         if self.media_layer is None:
             layer = self.media_layer = Gtk.DrawingArea()
@@ -754,6 +947,7 @@ class BrowserTab:
 
     def load_started(self):
         if self.editor.active is self:
+            self.editor.window.keyboard.web_leaving(self.view)
             self.editor.window.pins.cancel()
         if self.browser:
             self.playing = False
@@ -782,7 +976,7 @@ class BrowserTab:
             if self.editor.active is self:
                 if self.browser:
                     self.editor.webbar.sync(self)
-                if not self.browser or not self.editor.webbar.address.has_focus():
+                if not self.editor.start and (not self.browser or not self.editor.webbar.address.has_focus()):
                     self.view.grab_focus()
             elif self not in self.editor.playback:
                 self.capture()
@@ -865,7 +1059,7 @@ class BrowserTab:
         self.editor.overlay.set_overlay_pass_through(self.host, enabled)
         # GTK's overlay flag leaves the nested windows of the stack, layout
         # and WebView interactive. Pass events through the entire subtree.
-        if self.browser and self.host.get_realized():
+        if self.host.get_realized():
             windows = list(self.host.get_window().get_children())
             while windows:
                 window = windows.pop()
@@ -873,6 +1067,7 @@ class BrowserTab:
                 windows.extend(window.get_children())
 
     def show(self):
+        self.host.set_opacity(1)
         self._pass_through(False)
         self.host.show()
         if self.browser:
@@ -937,6 +1132,9 @@ class BrowserTab:
         # reflow let just one corner pixel intersect the canvas, keeping the
         # full viewport and leaving the rest of the board free for the pen.
         if not keep_live:
+            # The native child can be larger than the offscreen allocation.
+            # Keep it mapped for capture but never paint a second copy.
+            self.host.set_opacity(0)
             self.hide_magnifier()
             self.editor.end_playback(self)
             if self.browser:

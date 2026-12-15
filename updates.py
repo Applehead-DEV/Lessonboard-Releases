@@ -13,7 +13,7 @@ from urllib.parse import urlsplit
 from urllib.request import HTTPRedirectHandler, Request, build_opener, HTTPSHandler
 from zipfile import ZipFile
 
-VERSION = "0.2.0"
+VERSION = "0.3.0"
 REPO = "Applehead-DEV/Lessonboard-Releases"
 RELEASES = f"https://github.com/{REPO}/releases"
 # Pin the repository identity even if its name is recycled.

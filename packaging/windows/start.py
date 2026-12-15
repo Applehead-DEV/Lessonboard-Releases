@@ -22,7 +22,9 @@ def configure():
 
 if __name__ == '__main__':
     try:
-        runpy.run_path(str(configure() / 'lessonboard.py'), run_name='__main__')
+        configure()
+        # Use the packaged, source-validated bytecode for the main module too.
+        runpy.run_module('lessonboard', run_name='__main__', alter_sys=True)
     except (Exception, SystemExit) as error:
         if isinstance(error, SystemExit) and not error.code:
             raise

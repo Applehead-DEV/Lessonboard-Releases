@@ -11,6 +11,8 @@ gi.require_version("GdkPixbuf", "2.0")
 gi.require_version("Gdk", "3.0")
 from gi.repository import Gdk, GdkPixbuf, GLib, Poppler
 
+from hyperlinks import safe_url
+
 
 PDF_LONG_EDGE = 2400
 IMAGE_LONG_EDGE = 3200
@@ -78,6 +80,38 @@ class BlankDocument:
                                max(1, round(self.height * scale)), self.rgb)[0]
 
 
+def _web_links(page, width, height):
+    # Poppler already applies CropBox and page rotation. Its origin is the
+    # lower left, whereas the Cairo preview starts at the upper left.
+    for mapping in page.get_link_mapping():
+        # Keep the owning boxed action alive while reading its nested URI.
+        action = mapping.action
+        if not action or action.type != Poppler.ActionType.URI:
+            continue
+        try:
+            target = action.uri.uri
+        except UnicodeError:
+            continue
+        url = safe_url(target) if target else None
+        area = mapping.area
+        if not url or not all(map(math.isfinite, (area.x1, area.y1, area.x2, area.y2))):
+            continue
+        x1, x2 = sorted((area.x1, area.x2))
+        y1, y2 = sorted((area.y1, area.y2))
+        left, right = max(0, x1 / width), min(1, x2 / width)
+        top, bottom = max(0, 1 - y2 / height), min(1, 1 - y1 / height)
+        if left < right and top < bottom:
+            yield left, top, right - left, bottom - top, url
+
+
+def link_target(links, x, y):
+    """Resolve a point in normalized, top-left source coordinates."""
+    for left, top, width, height, url in links:
+        if left <= x < left + width and top <= y < top + height:
+            return url
+    return None
+
+
 class PdfDocument:
     def __init__(self, path):
         self.name = path.name
@@ -88,6 +122,7 @@ class PdfDocument:
             if error.matches(Poppler.error_quark(), Poppler.Error.ENCRYPTED):
                 raise ValueError("This PDF needs a password. Open an unlocked copy.") from error
             raise ValueError("The PDF could not be opened. Check that the file is complete.") from error
+        self._links = {}
         self.count = self._pdf.get_n_pages()
         if self.count < 1:
             raise ValueError("The PDF contains no pages.")
@@ -106,7 +141,20 @@ class PdfDocument:
                                           max(1, round(height * scale)))
         context.scale(scale, scale)
         page.render(context)
+        # Extract on the same worker as the page render, never on a pointer
+        # event. Skip thumbnail-only requests when scrolling a large PDF.
+        if max_edge == PDF_LONG_EDGE and index not in self._links:
+            self._links[index] = tuple(_web_links(page, width, height))
         return surface
+
+    def links(self, index):
+        return self._links.get(index, ())
+
+    def link_at(self, index, x, y, geometry):
+        left, top, width, height = geometry
+        if width > 0 and height > 0:
+            return link_target(self.links(index), (x-left)/width, (y-top)/height)
+        return None
 
 
 class ImageDocument:

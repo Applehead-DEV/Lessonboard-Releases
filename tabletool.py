@@ -136,6 +136,73 @@ class CellEditor(Gtk.TextView):
         self.scroll_mark_onscreen(buffer.get_insert())
 
 
+def configure_touch_popover(popup):
+    """Close immediately when a second finger taps outside a held menu."""
+    popup.set_transitions_enabled(False)
+    popup.connect("event", _outside_touch)
+    anchor = popup.get_relative_to()
+
+    watch = None
+
+    def stop(*_):
+        nonlocal watch
+        if watch:
+            window, handler = watch
+            window.disconnect(handler)
+            watch = None
+
+    def unmap(button):
+        stop()
+        if popup.get_visible():
+            popup.popdown()
+
+    def watch_press(button, event):
+        nonlocal watch
+        if event.type == Gdk.EventType.TOUCH_BEGIN and not watch:
+            window = button.get_toplevel()
+            sequence = event.sequence
+
+            def second_contact(_, other):
+                # A cell editor may consume the press but pass the release on.
+                if (other.type in (Gdk.EventType.TOUCH_BEGIN, Gdk.EventType.TOUCH_END)
+                        and other.sequence != sequence):
+                    stop()
+                    # Cancel the pressed GtkButton gesture before its eventual
+                    # release can open a menu over the new selection.
+                    if button.get_sensitive():
+                        button.set_sensitive(False)
+                        button.set_sensitive(True)
+                return False
+
+            watch = window, window.connect("event", second_contact)
+        elif event.type in (Gdk.EventType.TOUCH_END, Gdk.EventType.TOUCH_CANCEL):
+            stop()
+        return False
+
+    def released(button, event):
+        # Deselecting the table unmaps More before the first finger lifts.
+        if event.type == Gdk.EventType.TOUCH_END and not button.get_mapped():
+            unmap(button)
+
+    anchor.connect("unmap", unmap)
+    anchor.connect("event", watch_press)
+    anchor.connect("event-after", released)
+
+
+def _outside_touch(popup, event):
+    # GTK can ignore a second finger's outside tap while the first holds
+    # a control. The modal popover receives the original widget's event.
+    if (event.type != Gdk.EventType.TOUCH_BEGIN or not popup.get_mapped()
+            or Gtk.grab_get_current() != popup):
+        return False
+    target = Gtk.get_event_widget(event)
+    if (target and target.get_toplevel() == popup.get_toplevel()
+            and target.get_ancestor(Gtk.Popover) is None):
+        popup.popdown()
+        return True
+    return False
+
+
 class TableTool:
     def __init__(self, window, local_icon):
         self.window, self.board = window, window.board
@@ -144,6 +211,7 @@ class TableTool:
         window.overlay.connect("get-child-position", self.position)
         button = window.insert_table_button
         popup = Gtk.Popover.new(button)
+        configure_touch_popover(popup)
         self.picker = TablePicker(self.place, lambda *_: button.set_active(False))
         popup.add(self.picker)
         self.picker.show_all()
@@ -161,6 +229,7 @@ class TableTool:
         self.lines.set_tooltip_text("Cell lines and table border")
         self.lines.get_accessible().set_name("Cell lines and table border")
         self.line_panel = Gtk.Popover.new(self.lines)
+        configure_touch_popover(self.line_panel)
         self.lines.connect("clicked", self.line_options)
         self.controls.add(self.lines)
         self.controls.show_all()
@@ -209,6 +278,10 @@ class TableTool:
         for name in ("fill", "line_color", "border_color"):
             if name in changes and (whole or name == "border_color"):
                 self.window.remember_option("table_" + name, changes[name] or "")
+        for name in ("line_width", "border_width"):
+            if name in changes and (whole or name == "border_width"):
+                value = changes[name]
+                self.window.remember_option("table_" + name, 1 if value is None else value)
         if updated is not item:
             self.board._commit_pointer(ItemChange(item, updated), (updated,))
 
@@ -286,7 +359,8 @@ class TableTool:
                 dialog.connect("destroy", window.color_dialog_closed)
 
                 def resume(*_):
-                    if not window.closed and item is self.selected() and popup.get_child() is panel:
+                    if (not window.closed and self.lines.get_mapped() and item is self.selected()
+                            and popup.get_child() is panel):
                         popup.popup()
 
                 dialog.connect("destroy", resume)
@@ -345,7 +419,8 @@ class TableTool:
             prefs = w.prefs
             table = TableItem.at_point(point, board._geometry(), rows, cols, prefs.table_cell_size)
             table = table.styled(None, fill=prefs.table_fill or None, line_color=prefs.table_line_color or None,
-                                 border_color=prefs.table_border_color or None)
+                                 border_color=prefs.table_border_color or None,
+                                 line_width=prefs.table_line_width, border_width=prefs.table_border_width)
             board.insert_items((table,))
             w.remember_option("table_rows", rows)
             w.remember_option("table_cols", cols)
@@ -357,6 +432,13 @@ class TableTool:
         w.message("Tap the page to place your table. Escape cancels.")
 
     def edit(self, item, point):
+        # The next touch can arrive before the native focus-out signal.
+        # Commit the draft before reusing the entry for another cell.
+        if self.item is not None:
+            previous = self.item
+            saved = self.finish(advance=True)
+            if item is previous:
+                item = saved
         self.open_cell(item, *item.cell_at(point, self.board._geometry()))
 
     def open_cell(self, item, row, col):
@@ -371,6 +453,8 @@ class TableTool:
         self.item = None
         self.entry.set_text(item.cells[row][col])
         self.item, self.row, self.col = item, row, col
+        if self.window.reports:
+            self.window.reports.note("Cell editing")
         self.board.set_table_range((row, col, row, col))
         # GTK3 entry CSS needs an opaque editing surface. Match the text
         # contrast calculation by compositing the draft against white.

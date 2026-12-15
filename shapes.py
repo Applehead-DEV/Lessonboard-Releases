@@ -4,7 +4,7 @@ from math import atan2, copysign, cos, degrees, hypot, pi, sin, sqrt, tau
 
 import cairo
 
-from lineitem import line_path
+from lineitem import MIN_HANDLE_SPAN, line_path
 
 
 SHAPES = {"square": "Square", "circle": "Circle", "equilateral": "Equilateral triangle",
@@ -297,15 +297,28 @@ class ShapeItem:
             # A diagonal proportional drag follows the pointer exactly. Off
             # the diagonal, blend the two scale factors continuously through
             # either axis, keeping the opposite corner stationary.
-            scale = max(.01/min(w, h), sqrt(abs(nw/w * nh/h)))
+            scale = max(min(1, MIN_HANDLE_SPAN/min(w, h)), sqrt(abs(nw/w * nh/h)))
             nw, nh = copysign(w*scale, nw), copysign(h*scale, nh)
         else:
-            nw = copysign(max(.01, abs(nw)), nw)
-            nh = copysign(max(.01, abs(nh)), nh)
+            nw = copysign(max(min(w, MIN_HANDLE_SPAN), abs(nw)), nw)
+            nh = copysign(max(min(h, MIN_HANDLE_SPAN), abs(nh)), nh)
         shift_x, shift_y = rotate(sx*(nw-w)/2, sy*(nh-h)/2, self.angle)
-        return replace(self, pos=(self.pos[0]+shift_x/geo[2], self.pos[1]+shift_y/geo[3]),
-                       width=abs(nw)/geo[2], height=abs(nh)/geo[2],
-                       flip_x=self.flip_x ^ (nw < 0), flip_y=self.flip_y ^ (nh < 0))
+        moved = replace(self, pos=(self.pos[0]+shift_x/geo[2], self.pos[1]+shift_y/geo[3]),
+                        width=abs(nw)/geo[2], height=abs(nh)/geo[2],
+                        flip_x=self.flip_x ^ (nw < 0), flip_y=self.flip_y ^ (nh < 0))
+        if (nw < 0 or nh < 0) and not all(0 <= c <= 1 for c in moved.pos):
+            # A mirror around the page edge would put the entire shape outside.
+            _, _, width, height = moved.rect(geo)
+
+            def inside(center, size, span):
+                if 0 <= center <= 1:
+                    return center
+                half = min(.5, size/(2*span))
+                return max(half, min(1-half, center))
+
+            return replace(moved, pos=(inside(moved.pos[0], width, geo[2]),
+                                       inside(moved.pos[1], height, geo[3])))
+        return moved
 
     def paint_handles(self, cr, geo, rotating):
         points = self.handles(geo)

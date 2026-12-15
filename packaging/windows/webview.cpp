@@ -1,6 +1,7 @@
 // WebView2 composition host. All calls run on GTK's UI thread. The opaque
 // handle owns the view and pending COM callbacks take only weak references.
 #include <windows.h>
+#include <d3d11.h>
 #include <dcomp.h>
 #include <wrl.h>
 #include <WebView2.h>
@@ -28,7 +29,12 @@ struct View : std::enable_shared_from_this<View> {
     ComPtr<ICoreWebView2_8> audio;
     ComPtr<IDCompositionDevice> device;
     ComPtr<IDCompositionTarget> target;
-    ComPtr<IDCompositionVisual> visual;
+    ComPtr<IDCompositionVisual> visual, root, ink;
+    ComPtr<ID3D11Device> gpu;
+    ComPtr<ID3D11DeviceContext> context;
+    ComPtr<IDCompositionSurface> surface;
+    UINT surfaceW=0, surfaceH=0;
+    UINT32 pointerFrame = 0;
     bool browser;
     bool filtering = false;
     View(HWND h, Notify n, bool b) : window(h), notify(n), browser(b) {}
@@ -61,15 +67,65 @@ struct View : std::enable_shared_from_this<View> {
                 }).Get());
     }
 
+    HRESULT overlay(const void* pixels, UINT w, UINT h, UINT stride, int x, int y) {
+        if (!context || !ink || !pixels || !w || !h || stride < w*4) return E_INVALIDARG;
+        if (!surface || w != surfaceW || h != surfaceH) {
+            surface.Reset();
+            CHECK(device->CreateSurface(w, h, DXGI_FORMAT_B8G8R8A8_UNORM,
+                DXGI_ALPHA_MODE_PREMULTIPLIED, &surface));
+            surfaceW=w;
+            surfaceH=h;
+        }
+        POINT origin{};
+        ComPtr<IDXGISurface> destination;
+        CHECK(surface->BeginDraw(nullptr, IID_PPV_ARGS(&destination), &origin));
+        ComPtr<ID3D11Texture2D> texture;
+        HRESULT result = destination.As(&texture);
+        if (SUCCEEDED(result)) {
+            // A DComp surface may occupy only part of the underlying atlas.
+            UINT left=origin.x, top=origin.y;
+            D3D11_BOX box{left,top,0,left+w,top+h,1};
+            D3D11_TEXTURE2D_DESC desc{};
+            texture->GetDesc(&desc);
+            if (origin.x < 0 || origin.y < 0 || box.right > desc.Width || box.bottom > desc.Height)
+                result = E_BOUNDS;
+            else
+                context->UpdateSubresource(texture.Get(), 0, &box, pixels, stride, 0);
+        }
+        CHECK(surface->EndDraw());
+        CHECK(result);
+        CHECK(ink->SetOffsetX(static_cast<float>(x)));
+        CHECK(ink->SetOffsetY(static_cast<float>(y)));
+        CHECK(ink->SetContent(surface.Get()));
+        return device->Commit();
+    }
+
     HRESULT attach(ICoreWebView2CompositionController* cc) {
         composition = cc;
         CHECK(composition.As(&controller));
         CHECK(controller->get_CoreWebView2(&web));
         CHECK(web.As(&audio));
-        CHECK(DCompositionCreateDevice(nullptr, IID_PPV_ARGS(&device)));
+        ComPtr<IDXGIDevice> dxgi;
+        if (browser) {
+            for (auto driver : {D3D_DRIVER_TYPE_HARDWARE, D3D_DRIVER_TYPE_WARP}) {
+                if (SUCCEEDED(D3D11CreateDevice(nullptr, driver, nullptr, D3D11_CREATE_DEVICE_BGRA_SUPPORT,
+                        nullptr, 0, D3D11_SDK_VERSION, &gpu, nullptr, &context))) {
+                    gpu.As(&dxgi);
+                    break;
+                }
+            }
+        }
+        if (!dxgi || FAILED(DCompositionCreateDevice(dxgi.Get(), IID_PPV_ARGS(&device)))) {
+            context.Reset();
+            CHECK(DCompositionCreateDevice(nullptr, IID_PPV_ARGS(&device)));
+        }
         CHECK(device->CreateTargetForHwnd(window, TRUE, &target));
         CHECK(device->CreateVisual(&visual));
-        CHECK(target->SetRoot(visual.Get()));
+        CHECK(device->CreateVisual(&root));
+        CHECK(device->CreateVisual(&ink));
+        CHECK(root->AddVisual(visual.Get(), FALSE, nullptr));
+        CHECK(root->AddVisual(ink.Get(), TRUE, visual.Get()));
+        CHECK(target->SetRoot(root.Get()));
         CHECK(composition->put_RootVisualTarget(visual.Get()));
         CHECK(device->Commit());
         ComPtr<ICoreWebView2Settings> settings;
@@ -231,14 +287,22 @@ API void lb_release(Handle* h) {
     (*h)->notify = nullptr;
     delete h;
 }
+API HRESULT lb_overlay(Handle* h, const void* pixels, UINT w, UINT height, UINT stride, int x, int y) {
+    return (*h)->overlay(pixels,w,height,stride,x,y);
+}
 API void lb_bounds(Handle* h, int width, int height, double zoom, int mode) {
     auto v = *h;
     RECT rect{0,0,width,height};
     v->controller->put_Bounds(rect);
     v->controller->put_ZoomFactor(std::clamp(zoom, 0.25, 5.0));
     v->controller->put_IsVisible(mode != 0);
-    // GTK draws passive video frames, so it can composite ink and other layers.
-    if (mode == 2) {
+    // 2 keeps the screenshot fallback. 3 leaves the live browser under the ink.
+    if (mode != 3) {
+        v->ink->SetContent(nullptr);
+        v->surface.Reset();
+    }
+    // Both the playback fallback and a one-shot capture render offscreen.
+    if (mode == 2 || mode == 4) {
         D2D_RECT_F empty{0,0,0,0};
         v->visual->SetClip(empty);
     } else v->visual->SetClip(static_cast<IDCompositionClip*>(nullptr));
@@ -247,6 +311,68 @@ API void lb_bounds(Handle* h, int width, int height, double zoom, int mode) {
 API void lb_mouse(Handle* h, int event, int keys, int data, int x, int y) {
     (*h)->composition->SendMouseInput(static_cast<COREWEBVIEW2_MOUSE_EVENT_KIND>(event),
         static_cast<COREWEBVIEW2_MOUSE_EVENT_VIRTUAL_KEYS>(keys), data, POINT{x,y});
+}
+// GTK dispatches touch after the Win32 message has returned. Build pointer
+// metadata from that contact in WebView client pixels, without GetPointerInfo
+// (which would now describe a different frame or have expired).
+API HRESULT lb_touch(Handle* h, UINT32 id, int phase, int x, int y, DWORD time) {
+    auto v = *h;
+    ComPtr<ICoreWebView2Environment3> env;
+    CHECK(v->environment.As(&env));
+    ComPtr<ICoreWebView2PointerInfo> p;
+    CHECK(env->CreateCoreWebView2PointerInfo(&p));
+    UINT32 flags = id == 1 ? POINTER_FLAG_PRIMARY : 0;
+    auto change = POINTER_CHANGE_NONE;
+    COREWEBVIEW2_POINTER_EVENT_KIND kind;
+    if (phase == 0) {
+        kind = COREWEBVIEW2_POINTER_EVENT_KIND_DOWN;
+        flags |= POINTER_FLAG_NEW | POINTER_FLAG_DOWN;
+        change = POINTER_CHANGE_FIRSTBUTTON_DOWN;
+    } else if (phase == 1) {
+        kind = COREWEBVIEW2_POINTER_EVENT_KIND_UPDATE;
+        flags |= POINTER_FLAG_UPDATE;
+    } else {
+        kind = COREWEBVIEW2_POINTER_EVENT_KIND_UP;
+        flags |= POINTER_FLAG_UP;
+        if (phase == 3) flags |= POINTER_FLAG_CANCELED;
+        change = POINTER_CHANGE_FIRSTBUTTON_UP;
+    }
+    if (phase < 2) flags |= POINTER_FLAG_INRANGE | POINTER_FLAG_INCONTACT | POINTER_FLAG_FIRSTBUTTON;
+    CHECK(p->put_PointerKind(PT_TOUCH));
+    CHECK(p->put_PointerId(id));
+    CHECK(p->put_FrameId(++v->pointerFrame));
+    CHECK(p->put_PointerFlags(flags));
+    CHECK(p->put_ButtonChangeKind(change));
+    CHECK(p->put_PixelLocation(POINT{x, y}));
+    CHECK(p->put_PixelLocationRaw(POINT{x, y}));
+    CHECK(p->put_Time(time ? time : GetTickCount()));
+    CHECK(p->put_HistoryCount(1));
+    RECT contact{x-4, y-4, x+4, y+4};
+    CHECK(p->put_TouchMask(TOUCH_MASK_CONTACTAREA));
+    CHECK(p->put_TouchContact(contact));
+    CHECK(p->put_TouchContactRaw(contact));
+    return v->composition->SendPointerInput(kind, p.Get());
+}
+// Only the host requests a field check. Never accept a page message as a
+// response, and never pass arbitrary renderer-provided strings into Python.
+API int lb_keyboard(Handle* h, const wchar_t* script, const wchar_t* request) {
+    auto weak = (*h)->weak_from_this();
+    auto done = Callback<ICoreWebView2ExecuteScriptCompletedHandler>(
+        [weak, id = std::wstring(request)](HRESULT status, LPCWSTR result) -> HRESULT {
+            if (auto v = weak.lock(); v && !id.empty()) {
+                const bool yes = SUCCEEDED(status) && result && !wcscmp(result, L"true");
+                v->send(yes ? L"keyboard-yes" : L"keyboard-no", id.c_str());
+            }
+            return S_OK;
+        });
+    return SUCCEEDED((*h)->web->ExecuteScript(script, done.Get()));
+}
+// Allow only text and key input in this specific WebView. No system keystrokes.
+API int lb_web_key(Handle* h, int text, const wchar_t* params) {
+    auto done = Callback<ICoreWebView2CallDevToolsProtocolMethodCompletedHandler>(
+        [](HRESULT, LPCWSTR) -> HRESULT { return S_OK; });
+    return SUCCEEDED((*h)->web->CallDevToolsProtocolMethod(
+        text ? L"Input.insertText" : L"Input.dispatchKeyEvent", params, done.Get()));
 }
 API int lb_action(Handle* h, const wchar_t* action, const wchar_t* uri) {
     auto v = *h;
@@ -266,6 +392,14 @@ API int lb_action(Handle* h, const wchar_t* action, const wchar_t* uri) {
     else if (!wcscmp(action,L"canForward")) v->web->get_CanGoForward(&value);
     else if (!wcscmp(action,L"playing")) v->audio->get_IsDocumentPlayingAudio(&value);
     else if (!wcscmp(action,L"mute")) v->audio->put_IsMuted(uri != nullptr);
+    else if (!wcscmp(action, L"keyboardFocus")) {
+        // Touching a non-focusable GTK button still blurs the native child.
+        // Results pages may then remove focus from their search input.
+        auto done = Callback<ICoreWebView2CallDevToolsProtocolMethodCompletedHandler>(
+            [](HRESULT, LPCWSTR) -> HRESULT { return S_OK; });
+        v->web->CallDevToolsProtocolMethod(L"Emulation.setFocusEmulationEnabled",
+            uri ? LR"({"enabled":true})" : LR"({"enabled":false})", done.Get());
+    }
     else if (!wcscmp(action,L"focus")) v->controller->MoveFocus(COREWEBVIEW2_MOVE_FOCUS_REASON_PROGRAMMATIC);
     return value;
 }

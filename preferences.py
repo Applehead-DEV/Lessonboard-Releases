@@ -8,14 +8,16 @@ import tempfile
 
 MAX_PEN_WIDTH = 100
 TABLE_LIMIT = 8
+MAX_TABLE_WIDTH = 8
 FILLED_SHAPES = ("square", "circle", "equilateral", "right")
 SHAPE_KINDS = (*FILLED_SHAPES, "quadrant", "axes")
+LINE_STYLES = ("plain", "end", "both")
 COLOR_OPTIONS = ("text_color", "line_color", "table_fill", "table_line_color", "table_border_color",
                  *(kind + "_fill" for kind in FILLED_SHAPES), *(kind + "_outline" for kind in SHAPE_KINDS))
 COLOR_KEYS = ("ink", "color_2", "color_3", "color_4", "color_5", "color_6")
 
 
-BOOLEAN_OPTIONS = ("block_ads", "snap_rotation", "pin_previews", "fullscreen",
+BOOLEAN_OPTIONS = ("block_ads", "snap_rotation", "pin_previews", "fullscreen", "touch_keyboard",
                    "text_bold", "text_italic", "text_underline", "code_wrap",
                    "code_line_numbers", "code_guides", "code_plain_guides")
 WEB_SIZES = ("calculator_size", "browser_size")
@@ -57,6 +59,8 @@ class Preferences:
         self.line_style = "end"
         self.arrow_style = "end"
         self.shape_kind = "square"
+        self.tool_widths = {}  # Follow pen width until explicitly changed.
+        self.table_line_width = self.table_border_width = 1
         self.table_rows = self.table_cols = 3
         self.table_cell_size = None
         for name in COLOR_OPTIONS:
@@ -67,7 +71,7 @@ class Preferences:
         self.text_size = 24
         for name in BOOLEAN_OPTIONS:
             setattr(self, name, False)
-        self.block_ads = True
+        self.block_ads = self.touch_keyboard = True
         self.desmos_version = "georgia"
         self.calculator_size = self.browser_size = None
         self.code_language = "python3"
@@ -149,7 +153,7 @@ class Preferences:
             elif slot == "" and "ink" in board:
                 self.color_slot = 0  # Older settings have one pen color.
             kind = board.get("shape_kind")
-            if board.get("line_style") in ("plain", "end", "both"):
+            if board.get("line_style") in LINE_STYLES:
                 self.line_style = board["line_style"]
             if board.get("arrow_style") in ("end", "both"):
                 self.arrow_style = board["arrow_style"]
@@ -158,11 +162,20 @@ class Preferences:
             theme = board.get("theme", "").strip().lower()
             if theme in {"day", "dark"}:
                 self.theme = theme
+            for tool in (*SHAPE_KINDS, *LINE_STYLES):
+                try:
+                    width = board.getint(tool + "_width")
+                except ValueError:
+                    continue
+                if width is not None and 1 <= width <= MAX_PEN_WIDTH:
+                    self.tool_widths[tool] = width
             for name, low, high in (("timer_seconds", 1, 5999), ("timer_volume", 0, 100),
                                     ("table_rows", 1, TABLE_LIMIT), ("table_cols", 1, TABLE_LIMIT),
                                     ("text_size", 6, 240), ("code_size", 6, 240),
                                     ("code_indent_width", 1, 8), ("width", 1, MAX_PEN_WIDTH),
-                                    ("eraser_width", 1, 64), ("transparency", 0, 100)):
+                                    ("eraser_width", 1, 64), ("transparency", 0, 100),
+                                    ("table_line_width", 0, MAX_TABLE_WIDTH),
+                                    ("table_border_width", 0, MAX_TABLE_WIDTH)):
                 try:
                     value = board.getint(name)
                 except ValueError:
@@ -187,8 +200,11 @@ class Preferences:
                 f"line_style = {self.line_style}\narrow_style = {self.arrow_style}\n"
                 f"shape_kind = {self.shape_kind}\ntransparency = {self.transparency}\ntheme = {self.theme}\n")
         for name in (*BOOLEAN_OPTIONS, *CHOICES, "timer_seconds", "timer_volume", *COLOR_OPTIONS,
-                     "table_rows", "table_cols", "text_size", "code_size", "code_indent_width"):
+                     "table_rows", "table_cols", "table_line_width", "table_border_width",
+                     "text_size", "code_size", "code_indent_width"):
             data += f"{name} = {getattr(self, name)}\n"
+        for tool, width in self.tool_widths.items():
+            data += f"{tool}_width = {width}\n"
         for name in (*WEB_SIZES, "table_cell_size"):
             size = getattr(self, name)
             if size:

@@ -120,6 +120,18 @@ class TimerWindowTests(unittest.TestCase):
         panel.accept.clicked()
         return self.manager.cards[-1]
 
+    def wait_for_layout(self, card, grip_width=None):
+        from timers import timer_height
+        # GTK can take several frames to allocate a scaled card on a busy display.
+        size = card.width, timer_height(card.width, card.compact)
+        end = time.monotonic() + 2
+        while ((card.get_allocated_width(), card.get_allocated_height()) != size
+               or (grip_width is not None and (not card.floating_grip.get_mapped()
+                   or card.floating_grip.get_allocated_width() != grip_width))):
+            self.assertLess(time.monotonic(), end, "Clock did not reach its requested size")
+            Gtk.main_iteration_do(False)
+            time.sleep(.002)
+
     def test_resize_from_either_corner_and_fit_viewport(self):
         from timers import MIN_WIDTH, timer_height, timer_limit
         card = self.add()
@@ -140,7 +152,7 @@ class TimerWindowTests(unittest.TestCase):
         # The opposite handle stays anchored, even when dragging beyond the minimum.
         card.resize_from(rect.x, rect.y, rect.width, -10000, True)
         self.manager.position(overlay, card, rect)
-        self.assertEqual(MIN_WIDTH, 1)
+        self.assertGreaterEqual(MIN_WIDTH, 5)
         self.assertEqual(rect.width, MIN_WIDTH)
         self.assertEqual((rect.x + rect.width, rect.y + rect.height), (w, h))
         self.assertTrue(card.name.get_visible())
@@ -158,22 +170,17 @@ class TimerWindowTests(unittest.TestCase):
         card = self.add()
         handle = card.move_grip
         self.assertTrue(handle.is_ancestor(card))
-        self.assertTrue(card.move_icon.is_ancestor(handle))
-        self.assertTrue(card.name.is_ancestor(handle))
+        self.assertIs(card.name, handle)
         for width, compact in ((316, False), (84, False), (84, True)):
             card.width = width
             card.set_compact(compact)
-            self.assertTrue(card.move_icon.get_visible())
             self.assertTrue(card.name.get_visible())
-            self.assertEqual(card.name.get_text(), digits(card.value) if compact else card.title())
+            self.assertEqual(card.name.get_text(), digits(card.value) if compact else "")
             card.x, card.y = 80, 80
             self.w.overlay.queue_allocate()
-            end = time.monotonic() + .08
-            while time.monotonic() < end:
-                Gtk.main_iteration_do(False)
-                time.sleep(.002)
+            self.wait_for_layout(card)
             press = Gdk.Event.new(Gdk.EventType.BUTTON_PRESS)
-            x, y, w, h = card.scaled_rect(card.move_icon)
+            x, y, w, h = card.scaled_rect(handle)
             press.x, press.y = x + w/2, y + h/2
             self.assertIs(card.target(press.x, press.y), handle)
             if not compact:
@@ -182,11 +189,14 @@ class TimerWindowTests(unittest.TestCase):
                     self.assertIs(card.target(x+w/2, y+h/2), button)
             # Allocation can move the card up to fit a short viewport.
             start_x, start_y = card.x, card.y
-            press.button, press.x_root, press.y_root = 1, 120, 90
+            # Root coordinates must stay on the board even when the
+            # window manager centers the app on a large desktop.
+            _, left, top = card.get_window().get_origin()
+            press.button, press.x_root, press.y_root = 1, left + press.x, top + press.y
             card.emit("button-press-event", press)
             move = Gdk.Event.new(Gdk.EventType.MOTION_NOTIFY)
             move.state = Gdk.ModifierType.BUTTON1_MASK
-            move.x_root, move.y_root = 100, 120
+            move.x_root, move.y_root = press.x_root - 20, press.y_root + 30
             card.emit("motion-notify-event", move)
             card.emit("button-release-event", Gdk.Event.new(Gdk.EventType.BUTTON_RELEASE))
             self.assertEqual((card.x, card.y, card.width), (start_x - 20, start_y + 30, width))
@@ -207,11 +217,7 @@ class TimerWindowTests(unittest.TestCase):
                 height = timer_height(width, compact)
                 card.x, card.y = 160, 160
                 self.w.overlay.queue_allocate()
-                end = time.monotonic() + 2
-                while (card.get_allocated_width(), card.get_allocated_height()) != (width, height):
-                    self.assertLess(time.monotonic(), end, "Clock did not reach its requested size")
-                    Gtk.main_iteration_do(False)
-                    time.sleep(.002)
+                self.wait_for_layout(card)
                 for btn in (card.pin, card.more, card.reset, card.expand, card.less, card.extra,
                             card.play, card.small_play):
                     if btn.get_mapped():
@@ -254,10 +260,7 @@ class TimerWindowTests(unittest.TestCase):
                 card.x, card.y = 100, 100
                 self.w.overlay.queue_allocate()
                 card.show_handle()
-                end = time.monotonic() + .08
-                while time.monotonic() < end:
-                    Gtk.main_iteration_do(False)
-                    time.sleep(.002)
+                self.wait_for_layout(card, TOOL_SIZE)
                 grip = card.floating_grip
                 self.assertTrue(grip.get_mapped())
                 self.assertEqual(grip.get_allocated_width(), TOOL_SIZE)
@@ -309,7 +312,12 @@ class TimerWindowTests(unittest.TestCase):
                     if paused:
                         card.toggle()
                     started, state = card.clock.started, card.clock.state
-                    self.manager.open(card).shrink()
+                    self.assertTrue(card.expand.get_visible())
+                    self.assertEqual(card.expand.get_tooltip_text(), "Compact view")
+                    card.expand.clicked()
+                    self.assertTrue(card.compact)
+                    self.assertEqual(card.expand.get_tooltip_text(), "Expand")
+                    self.assertIsNone(self.manager.settings)
                     card.width = width
                     self.w.overlay.queue_allocate()
                     end = time.monotonic() + 2
@@ -346,7 +354,7 @@ class TimerWindowTests(unittest.TestCase):
                 start = card.clock.started
                 card.set_compact(True)
                 self.assertEqual(card.width, 150)
-                self.assertEqual(timer_height(1, True), 1)
+                self.assertGreaterEqual(timer_height(1, True), 5)
                 card.resize_from(50, 30, 150, -70, True)
                 self.assertEqual(card.x, 120)
                 self.assertEqual(card.y+timer_height(card.width, True), 30+timer_height(150, True))
@@ -408,6 +416,7 @@ class TimerWindowTests(unittest.TestCase):
         panel.rename()
         panel.entry.set_text("Quiz")
         panel.accept.clicked()
+        self.assertEqual(card.name.get_text(), "Quiz")
         self.assertEqual((card.title(), card.value, card.clock.state), ("Quiz", 6059, "Paused"))
         panel = self.manager.open(card)
         panel.set_preset(10)

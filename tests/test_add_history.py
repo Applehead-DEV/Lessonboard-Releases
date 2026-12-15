@@ -18,10 +18,10 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 class AddHistoryTests(unittest.TestCase):
     def setUp(self):
         from lessonboard import LessonWindow
-        self.window = LessonWindow(None)
-        self.addCleanup(self.window.destroy)
         self.directory = tempfile.TemporaryDirectory()
         self.addCleanup(self.directory.cleanup)
+        self.window = LessonWindow(None)
+        self.addCleanup(self.window.destroy)
 
     def wait_for(self, predicate):
         deadline = time.monotonic() + 5
@@ -95,6 +95,25 @@ class AddHistoryTests(unittest.TestCase):
             surface.show_page()
         surface.finish()
         return path
+
+    def test_pointer_on_launch_and_first_import_preserves_later_tool_choice(self):
+        w = self.window
+        self.assertEqual(w.tool, "pointer")
+        self.assertTrue(w.board._pointer_tool)
+        self.assertTrue(w.pointer_button.get_style_context().has_class("selected-tool"))
+        path = self.make_pdf("sample.pdf", 1)
+        w.select_tool("pen")
+        w.import_files([path])
+        self.wait_for(lambda: not w.importing and len(w.pages) == 1)
+        self.assertEqual(w.tool, "pointer")
+        self.assertTrue(w.board._pointer_tool)
+        w.select_tool("pen")
+        w.import_files([path])
+        self.wait_for(lambda: not w.importing and len(w.pages) == 2)
+        self.assertEqual(w.tool, "pen")
+        self.assertFalse(w.board._pointer_tool)
+        w.add_blank_page()
+        self.assertEqual(w.tool, "pen")
 
     def test_drop_add_all_includes_pages_outside_preview_and_is_one_undo(self):
         w = self.window
@@ -286,3 +305,81 @@ class AddHistoryTests(unittest.TestCase):
         w.insertion.place("Replacement", None)
         w.select_preview_page(w.pages[1])
         self.assertFalse(w.redo_button.is_sensitive())
+
+    def test_remove_first_middle_last_and_only_page(self):
+        w = self.window
+        for n in range(3):
+            w.add_blank_page()
+            w.insertion.place(str(n), None)
+        pages = w.pages.copy()
+        edits = [p.strokes.copy() for p in pages]
+        for page in (pages[0], pages[1], pages[2]):
+            w.select_preview_page(page)
+            self.wait_for(lambda: w.pages[w.index] is page)
+            w.remove_preview_page(page)
+            self.wait_for(lambda: page not in w.pages)
+            self.assertEqual(w.pages, [p for p in pages if p is not page])
+            w.undo_button.clicked()
+            self.wait_for(lambda: w.pages == pages)
+            self.assertIs(w.pages[w.index], page)
+            self.assertEqual([p.strokes for p in w.pages], edits)
+            w.redo_button.clicked()
+            self.wait_for(lambda: page not in w.pages)
+            w.undo()
+            self.wait_for(lambda: w.pages == pages)
+        for page in reversed(pages):
+            w.remove_preview_page(page)
+            self.wait_for(lambda: page not in w.pages)
+        self.assertTrue(w.undo_button.is_sensitive())
+        for page in pages:
+            w.undo()
+            self.wait_for(lambda: page in w.pages)
+        self.assertEqual(w.pages, pages)
+        self.assertEqual([p.strokes for p in w.pages], edits)
+        w.insertion.place("New edit", None)
+        self.assertFalse(w.redo_button.get_sensitive())
+
+    def test_import_remove_roundtrip_and_batch_history(self):
+        w = self.window
+        from documents import PdfDocument
+        pdf = PdfDocument(self.make_pdf("Multi.pdf", 3))
+        # Page history retains the reader. Let the worker finish, then release
+        # Poppler's file handle before Windows removes the temporary folder.
+        self.addCleanup(setattr, pdf, "_pdf", None)
+        self.addCleanup(w.executor.shutdown, wait=True)
+        w.import_files([pdf])
+        self.wait_for(lambda: not w.importing and len(w.pages) == 3)
+        order = w.pages.copy()
+        w.select_preview_page(order[1])
+        self.wait_for(lambda: w.index == 1)
+        w.remove_preview_page(order[1])
+        self.wait_for(lambda: len(w.pages) == 2)
+        w.undo()
+        self.wait_for(lambda: w.pages == order)
+        w.undo()
+        self.wait_for(lambda: not w.pages)
+        w.redo()
+        self.wait_for(lambda: w.pages == order)
+        w.redo()
+        self.wait_for(lambda: w.pages == [order[0], order[2]])
+
+    def test_remove_restore_parked_content_and_save(self):
+        from canvas import Park, parked_groups
+        from lessonfiles import lesson_snapshot
+        from pageitems import PageAddition
+        from projectfile import load_project, save_project
+        w = self.window
+        w.add_blank_page()
+        w.insertion.place("Answer", None)
+        page = w.pages[0]
+        answer = w.board.visible_items()[0]
+        page.strokes.append(Park(frozenset([answer]), "bottom", .5, PageAddition((answer,), ())))
+        w.remove_preview_page(page)
+        w.undo()
+        self.wait_for(lambda: w.pages == [page])
+        path = Path(self.directory.name) / "Restored.lessonboard"
+        save_project(path, lesson_snapshot(w), w.index)
+        pages, index = load_project(path)
+        self.assertEqual(index, 0)
+        group, = parked_groups(pages[0][2])
+        self.assertEqual(group.content.items[0].text, "Answer")

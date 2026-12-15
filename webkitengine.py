@@ -3,7 +3,18 @@ import weakref
 
 import cairo
 import gi
-from gi.repository import GLib
+from gi.repository import Gdk, Gio, GLib, Gtk
+
+_MODIFIERS = {"Ctrl": Gdk.ModifierType.CONTROL_MASK, "Alt": Gdk.ModifierType.MOD1_MASK,
+              "Shift": Gdk.ModifierType.SHIFT_MASK}
+_KEYVALS = {
+    "Enter": Gdk.KEY_Return, "Backspace": Gdk.KEY_BackSpace, "Tab": Gdk.KEY_Tab,
+    "Escape": Gdk.KEY_Escape, "Delete": Gdk.KEY_Delete, "Insert": Gdk.KEY_Insert,
+    "Home": Gdk.KEY_Home, "End": Gdk.KEY_End, "PageUp": Gdk.KEY_Page_Up,
+    "PageDown": Gdk.KEY_Page_Down, "Left": Gdk.KEY_Left, "Right": Gdk.KEY_Right,
+    "Up": Gdk.KEY_Up, "Down": Gdk.KEY_Down,
+    **{f"F{i}": Gdk.KEY_F1+i-1 for i in range(1, 13)},
+}
 
 
 def create_engine(window):
@@ -19,6 +30,12 @@ class WebKitEngine:
     """One per Lessonboard window. Never share Desmos sessions with websites."""
     def __init__(self, window, api):
         self.window, self.api = window, api
+        self.calculators = self.browser = self.filters = None
+        window.connect("destroy", self._close)
+
+    def _close(self, *_):
+        # WebKit contexts must be released on the GTK thread. Otherwise the
+        # window cycle can be collected by the next document's worker.
         self.calculators = self.browser = self.filters = None
 
     def new_view(self, tab, related=None):
@@ -48,6 +65,9 @@ class WebKitView:
     def __init__(self, engine, view, tab):
         self.engine, self.widget = engine, view
         self._tab = weakref.ref(tab)
+        self._keyboard_pending = set()
+        self._media_handler = None
+        view.connect("destroy", self._destroy)
         view.connect("decide-policy", self._navigation)
         view.connect("context-menu", lambda *_: True)
         view.connect("permission-request", lambda _, request: request.deny() or True)
@@ -66,10 +86,105 @@ class WebKitView:
     def _current(self):
         # Late events from a renderer replaced on Retry must be harmless.
         tab = self._tab()
-        if tab and not tab.disposed and tab.web is self:
+        if self.widget is not None and tab and not tab.disposed and tab.web is self:
             return tab
 
+    def _destroy(self, view):
+        # A delayed callback can retain this adapter after the host is gone.
+        # Drop its native view now, while destroy runs on the GTK thread.
+        self.widget = None
+        self._cancel_keyboard()
+        if self._media_handler is not None:
+            manager = view.get_user_content_manager()
+            manager.disconnect(self._media_handler)
+            manager.unregister_script_message_handler_in_world("playback", "lessonboard-playback")
+            self._media_handler = None
+
+    def _cancel_keyboard(self, *_):
+        for request in tuple(self._keyboard_pending):
+            request.cancel()
+
+    def web_keyboard(self, script, callback=None):
+        # Isolated world, main frame only. A navigated or closed page cannot
+        # complete a previous page's focus check.
+        request = Gio.Cancellable()
+        self._keyboard_pending.add(request)
+        evaluate = getattr(self.widget, "evaluate_javascript", None)
+        timeout = 0
+
+        def expire():
+            nonlocal timeout
+            timeout = 0
+            request.cancel()
+            return False
+
+        def received(view, result=None, *_):
+            self._keyboard_pending.discard(request)
+            if timeout:
+                GLib.source_remove(timeout)
+            accepted = False
+            if result is not None:
+                try:
+                    value = view.evaluate_javascript_finish(result)
+                    accepted = bool(value and value.is_boolean() and value.to_boolean())
+                except (GLib.Error, ValueError, TypeError):
+                    pass
+            if callback is not None:
+                callback(bool(accepted and not request.is_cancelled() and self._current()))
+            return False
+
+        if evaluate and self._current():
+            timeout = GLib.timeout_add(2000, expire)
+            try:
+                evaluate(script, -1, "lessonboard-keyboard", None, request, received, None)
+                return
+            except (GLib.Error, ValueError, TypeError):
+                pass
+        GLib.idle_add(received, self.widget)
+
+    def keyboard_focus(self, enabled):
+        # WebKitGTK shares GTK focus with the keyboard buttons.
+        pass
+
+    def web_key(self, key, modifiers=()):
+        tab = self._current()
+        view = self.widget
+        if not tab or tab.editor.active is not tab or not tab.ready or not view.get_mapped():
+            return False
+        state = Gdk.ModifierType(0)
+        for modifier in modifiers:
+            if modifier not in _MODIFIERS:
+                return False
+            state |= _MODIFIERS[modifier]
+        value = _KEYVALS.get(key)
+        if key == "Tab" and state & Gdk.ModifierType.SHIFT_MASK:
+            value = Gdk.KEY_ISO_Left_Tab
+        if value is None:
+            if len(key) != 1 or not key.isprintable():
+                return False
+            value = Gdk.unicode_to_keyval(ord(key))
+        # Send directly to this WebView, never to the desktop or global event queue.
+        display = view.get_display()
+        keyboard = display.get_default_seat().get_keyboard()
+        found, entries = Gdk.Keymap.get_for_display(display).get_entries_for_keyval(value)
+        for phase in (Gdk.EventType.KEY_PRESS, Gdk.EventType.KEY_RELEASE):
+            event = Gdk.Event.new(phase)
+            event.window = view.get_window()
+            event.keyval = value
+            event.state = state
+            event.set_device(keyboard)
+            event.send_event = True
+            event.time = Gtk.get_current_event_time()
+            if found:
+                event.hardware_keycode = entries[0].keycode
+                event.group = entries[0].group
+                if entries[0].level & 1:
+                    event.state |= Gdk.ModifierType.SHIFT_MASK
+            view.event(event)
+        return True
+
     def _terminated(self, *_):
+        self._cancel_keyboard()
         if tab := self._current():
             tab.terminated()
 
@@ -87,6 +202,7 @@ class WebKitView:
             return
         events = self.engine.api.LoadEvent
         if event == events.STARTED:
+            self._cancel_keyboard()
             tab.load_started()
         elif event == events.COMMITTED:
             tab.load_committed(view.get_uri())
@@ -138,7 +254,7 @@ class WebKitView:
         manager = view.get_user_content_manager()
         world = "lessonboard-playback"
         manager.register_script_message_handler_in_world("playback", world)
-        manager.connect("script-message-received::playback", self._media_changed)
+        self._media_handler = manager.connect("script-message-received::playback", self._media_changed)
         manager.add_script(api.UserScript.new_for_world("""
             (() => {
                 let playing = false;

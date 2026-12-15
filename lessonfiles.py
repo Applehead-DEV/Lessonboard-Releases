@@ -3,6 +3,8 @@ from dataclasses import replace
 from datetime import datetime
 from pathlib import Path
 import os
+import re
+import stat
 import time
 from uuid import uuid4
 
@@ -17,6 +19,41 @@ from shortcuts import cancel_on_escape, dialog_button
 SUFFIX = ".lb"
 LEGACY_SUFFIX = ".lessonboard"
 PROJECT_SUFFIXES = (SUFFIX, LEGACY_SUFFIX)
+
+
+RECOVERY_LIFETIME = 90 * 86400
+_RECOVERY_NAME = re.compile(
+    r".{1,48} [0-9]{4}-[0-9]{2}-[0-9]{2} [0-9]{2}-[0-9]{2}-[0-9]{2} [0-9a-f]{8}\.(?:lb|lessonboard)"
+)
+
+
+def prune_recovery(directory, opening=None):
+    """Only our generated files in the private recovery directory, never subfolders."""
+    cutoff = time.time() - RECOVERY_LIFETIME
+    try:
+        info = directory.lstat()
+        if (not stat.S_ISDIR(info.st_mode) or
+                getattr(info, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT):
+            return
+        keep = None
+        if opening and str(opening).lower().endswith(PROJECT_SUFFIXES):
+            try:
+                keep = Path(opening).stat()
+            except FileNotFoundError:
+                pass
+        for path in directory.iterdir():
+            if not _RECOVERY_NAME.fullmatch(path.name):
+                continue
+            try:
+                info = path.lstat()
+                if stat.S_ISREG(info.st_mode) and info.st_mtime < cutoff:
+                    if keep is not None and os.path.samestat(info, keep):
+                        continue
+                    path.unlink()
+            except OSError:
+                continue  # A locked file can be retried on the next launch.
+    except OSError:
+        pass  # No saved sessions yet or the state folder is unavailable.
 
 
 def lesson_snapshot(window, *, editable=True, images=None):
@@ -257,6 +294,8 @@ class LessonFiles:
             transient_for=w, modal=True, destroy_with_parent=True,
             action=Gtk.FileChooserAction.OPEN if opening else Gtk.FileChooserAction.SAVE)
         w.chooser = dialog
+        from touchkeyboard import TouchKeyboard
+        dialog.keyboard = TouchKeyboard(dialog, w)
         dialog.connect("key-press-event", cancel_on_escape)
         dialog_button(dialog, "Cancel", Gtk.ResponseType.CANCEL)
         dialog_button(dialog, "Open" if opening else "Save", Gtk.ResponseType.ACCEPT)
@@ -278,6 +317,8 @@ class LessonFiles:
         dialog.add_filter(fmt)
 
         def respond(chooser, response):
+            if chooser is not w.chooser:
+                return
             filename = chooser.get_filename() if response == Gtk.ResponseType.ACCEPT else None
             path = Path(filename) if filename else None
             if path and not opening and path.suffix.lower() != suffix:
@@ -290,9 +331,7 @@ class LessonFiles:
                     chooser.set_current_name(path.name)
                     GLib.idle_add(chooser.response, Gtk.ResponseType.ACCEPT)
                     return
-            w.chooser = None
-            chooser.hide()
-            GLib.idle_add(chooser.destroy)
+            self.dismiss_chooser(chooser)
             if path:
                 if action != "recover":
                     self.remember_folder(path)
@@ -303,10 +342,25 @@ class LessonFiles:
         dialog.connect("response", respond)
         self.show_chooser(dialog)
 
+    def dismiss_chooser(self, dialog):
+        # Release the modal grab before the next touch can open a popover.
+        self.window.chooser = None
+        dialog.keyboard.hide()
+        dialog.set_modal(False)
+        dialog.hide()
+        GLib.idle_add(dialog.destroy)
+
     def show_chooser(self, dialog):
+        def destroyed(chooser):
+            # Native closure can skip response. Never clear a newer dialog.
+            if self.window.chooser is chooser:
+                self.window.chooser = None
+        dialog.connect("destroy", destroyed)
         # GTK applies its own screen-sized default when the chooser is shown.
         # Shrink only oversized windows and respect GTK's native minimum size.
-        dialog.show()
+        # Keep the modal picker in front of the board in presentation mode.
+        dialog.set_position(Gtk.WindowPosition.CENTER_ON_PARENT)
+        dialog.present()
         width, height = dialog.get_size()
         limit_w, limit_h = self.window.get_size()
         if width > limit_w or height > limit_h:

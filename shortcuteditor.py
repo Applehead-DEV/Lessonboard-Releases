@@ -2,6 +2,7 @@
 from gi.repository import Gdk, Gtk
 
 from shortcuts import COMMANDS, REFERENCE, cancel_on_escape, chord, dialog_button
+from touchkeyboard import TouchKeyboard
 
 
 class ShortcutEditor(Gtk.Dialog):
@@ -9,6 +10,7 @@ class ShortcutEditor(Gtk.Dialog):
         super().__init__(title="Keyboard shortcuts", transient_for=window, modal=True,
                          destroy_with_parent=True)
         self.host = window
+        self.keyboard = TouchKeyboard(self, window)
         self.bindings = window.shortcuts
         self.host_size = None
         dialog_button(self, "Close", Gtk.ResponseType.CLOSE)

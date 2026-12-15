@@ -14,6 +14,11 @@ from pageitems import ImageItem
 from shortcuts import cancel_on_escape, dialog_button
 
 
+def _pdf_image(document, index):
+    surface = document.render(index)
+    return ImageItem(surface, (0, 0), 1, links=document.links(index))
+
+
 def image_surface(pixbuf):
     width, height = pixbuf.get_width(), pixbuf.get_height()
     if width * height > MAX_SOURCE_PIXELS:
@@ -252,9 +257,10 @@ class PageInsertion:
         if isinstance(content, str):
             item = w.text_overlay.new_item((0, 0), content)
         else:
-            width, height = content.get_width(), content.get_height()
+            item = content if isinstance(content, ImageItem) else ImageItem(content, (0, 0), 1)
+            width, height = item.surface.get_width(), item.surface.get_height()
             scale = min(1, .65 * (right-left) / width, .65 * (bottom-top) / height)
-            item = ImageItem(content, (0, 0), width * scale / pw)
+            item = replace(item, width=width * scale / pw)
         _, _, width, height = item.rect(geo)
         pos = (max(0, min((point[0]-ox-width/2)/pw, 1-width/pw)),
                max(0, min((point[1]-oy-height/2)/ph, 1-height/ph)))
@@ -304,7 +310,7 @@ class PageInsertion:
                 doc = open_document(Path(path))
                 if isinstance(doc, ImageDocument):
                     return image_surface(doc.load_pixbuf())
-                return doc if doc.count > 1 else doc.render(0)
+                return doc if doc.count > 1 else _pdf_image(doc, 0)
             window.on_result(window.executor.submit(read), loaded)
 
         def loaded(job):
@@ -332,7 +338,7 @@ class PageInsertion:
                         documents.append(content)
                         next_file()
                     elif response == Gtk.ResponseType.OK and index is not None:
-                        window.on_result(window.executor.submit(content.render, index), loaded)
+                        window.on_result(window.executor.submit(_pdf_image, content, index), loaded)
                     else:
                         next_file()
                 dialog.connect("response", respond)

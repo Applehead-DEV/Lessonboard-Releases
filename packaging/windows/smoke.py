@@ -3,6 +3,7 @@ import ctypes
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
 import hashlib
+import os
 from ctypes import wintypes
 import subprocess
 import time
@@ -491,7 +492,24 @@ def exercise_launcher(project, slot="runtime"):
     user = ctypes.windll.user32
     user.FindWindowW.restype = ctypes.c_void_p
     started = time.monotonic()
-    subprocess.run([root / 'Lessonboard.exe', project], timeout=10, check=True)
+    with subprocess.Popen([root / 'Lessonboard.exe', project]) as launcher:
+        first_seen = None
+        while launcher.poll() is None and time.monotonic() - started < 25:
+            splash = ctypes.c_void_p(user.FindWindowW("Static", "Lessonboard startup"))
+            if splash.value and user.IsWindowVisible(splash) and first_seen is None:
+                owner = wintypes.DWORD()
+                user.GetWindowThreadProcessId(splash, ctypes.byref(owner))
+                if owner.value == launcher.pid:
+                    first_seen = time.monotonic() - started
+                    bounds = wintypes.RECT()
+                    assert user.GetWindowRect(splash, ctypes.byref(bounds))
+                    side = bounds.right - bounds.left
+                    assert side == bounds.bottom - bounds.top and 96 <= side <= 512
+                    assert user.GetWindowLongW(splash, -20) & 0x08000000  # WS_EX_NOACTIVATE
+                    print(f"Startup icon {side}px visible at {1000 * first_seen:.0f} ms")
+            time.sleep(.012)
+        assert launcher.wait(timeout=2) == 0 and first_seen is not None, "missing startup icon"
+        assert not user.FindWindowW("Static", "Lessonboard startup"), "startup icon lingered"
     while time.monotonic() - started < 25:
         handle = user.FindWindowW(None, f"{project.name} · Lessonboard")
         if handle:
@@ -594,10 +612,29 @@ def exercise_object_controls():
     import unittest
     checks = (
         "test_lessonfiles.LessonFileTests.test_manual_update_check",
+        "test_lessonfiles.LessonFileTests.test_help_copies_only_latest_report_and_opens_separate_folder",
+        "test_lessonfiles.RecoveryRetentionTests.test_older_than_90_days_only_generated_files",
+        "test_diagnostics.ReportTests",
+        "test_add_history.AddHistoryTests.test_remove_first_middle_last_and_only_page",
+        "test_add_history.AddHistoryTests.test_import_remove_roundtrip_and_batch_history",
+        "test_add_history.AddHistoryTests.test_remove_restore_parked_content_and_save",
+        "test_clock_touch.ClockTouchTests",
+        "test_windows_touch.WindowsTouchTests",
+        "test_web_key_order.WebKeyOrderTests",
+        "test_ink_cache.InkCacheTests.test_translation_damage_covers_handles_reversal_and_off_page_motion",
+        "test_ink_cache.InkCacheTests.test_refined_pen_release_repairs_only_the_live_stroke",
+        "test_ink_cache.InkCacheTests.test_mixed_drag_background_stops_before_first_moving_ink",
+        "test_hyperlinks.LinkTests",
+        "test_hyperlinks.PointerLinkTests",
+        "test_link_editor.LinkEditorTests",
+        "test_pdf_links.PdfLinkTests",
+        "test_live_grip.LiveGripTests",
         "test_ink_cache.InkCacheTests.test_group_drag_reuses_ink_and_matches_full_replay",
         "test_group_storage.GroupStorageTests.test_ungrouped_image_flips_do_not_block_older_readers",
         "test_group_storage.GroupStorageTests.test_plain_and_multiline_tables_require_supported_readers",
         "test_board_controls.BoardControlTests.test_icon_and_about",
+        "test_board_controls.BoardControlTests.test_public_github_link",
+        "test_board_controls.BoardControlTests.test_delivered_page_results_release_without_cyclic_collection",
         "test_board_controls.BoardControlTests.test_about_uses_desktop_titlebar_and_lessonboard_icon",
         "test_board_controls.BoardControlTests.test_hover_labels_cover_board_menus_and_floating_toolbar",
         "test_board_controls.BoardControlTests.test_timer_popup_does_not_resize_bars",
@@ -633,3 +670,8 @@ def exercise_object_controls():
 
 
 exercise_object_controls()
+
+# Touch injection is restricted to the private lab on hosted Windows runners.
+touch_lab = Path(__file__).resolve().parents[2] / "tests/touch/check.py"
+if touch_lab.is_file() and os.environ.get("RUNNER_ENVIRONMENT") == "github-hosted":
+    subprocess.run([sys.executable, "-I", "-u", "-B", str(touch_lab), str(root)], timeout=420, check=True)

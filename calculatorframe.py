@@ -64,10 +64,14 @@ class CalculatorFrame:
         x, y, w, h = self.item.rect(self.board._geometry())
         return x-MARGIN, y-MARGIN, w+2*MARGIN, h+2*MARGIN
 
-    def strip(self, width=106, height=40):
+    def strip(self, width=106, height=40, grip_offset=None):
         x, y, w, h = self.bounds()
         vw, vh = self.board._size()
-        if y >= height+6:
+        if grip_offset is not None:
+            # Stay on the grabbed side until release, just like other objects.
+            x += MARGIN + grip_offset[0]
+            y += MARGIN + grip_offset[1]
+        elif y >= height+6:
             y -= height+6
         elif y+h+height+6 <= vh:
             y += h+6

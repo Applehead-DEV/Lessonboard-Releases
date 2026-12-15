@@ -46,7 +46,7 @@ class CompactTextTests(unittest.TestCase):
             self.resize_box(width)
             self.assertLessEqual(self.overlay.positions[self.overlay.frame][2], width)
             self.assertEqual(c.more.get_visible(), inline < 3)
-            self.assertEqual(c.toolbar.get_children(), [*c.groups[:inline], c.more])
+            self.assertEqual(c.toolbar.get_children(), [*c.groups[:inline], c.delete, c.more])
             self.assertEqual(c.overflow.get_children(), list(c.groups[inline:]))
         with patch.object(self.overlay.overlay, "get_allocated_width", return_value=175):
             self.overlay.reposition()

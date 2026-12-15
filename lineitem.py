@@ -3,6 +3,7 @@ from dataclasses import dataclass, field, replace
 from math import atan2, ceil, cos, hypot, inf, pi, sin, sqrt, tau
 
 STYLES = {"plain": "Plain line", "end": "Arrow", "both": "Double arrow"}
+MIN_HANDLE_SPAN = 8  # Logical screen pixels while resizing, independent of page zoom.
 
 
 def head_size(length, width, style):
@@ -101,7 +102,7 @@ class LineItem:
         x, y = ox + self.pos[0] * w, oy + self.pos[1] * h
         return (x, y), (x + self.vector[0] * w, y + self.vector[1] * w)
 
-    def aim(self, handle, target, geo, snap):
+    def aim(self, handle, target, geo, snap, *, minimum=0):
         start, end = self.endpoints(geo)
         anchor = end if handle == "start" else start
         dx, dy = target[0] - anchor[0], target[1] - anchor[1]
@@ -115,6 +116,17 @@ class LineItem:
             if delta:
                 fraction = min(fraction, ((high if delta > 0 else low) - coord) / delta)
         dx, dy = dx * max(0, fraction), dy * max(0, fraction)
+        # Drawing a new segment can start at zero. While editing, keep the
+        # endpoints distinct even when dragging directly onto the anchor.
+        minimum = min(minimum, hypot(*self.vector)*w)
+        length = hypot(dx, dy)
+        if length < minimum:
+            if length:
+                dx, dy = dx*minimum/length, dy*minimum/length
+            if not length or not (ox <= anchor[0]+dx <= ox+w and oy <= anchor[1]+dy <= oy+h):
+                # The new direction points out of the page. Keep the old one.
+                factor = (-minimum if handle == "start" else minimum) / hypot(*self.vector)
+                dx, dy = self.vector[0]*factor, self.vector[1]*factor
         if handle == "start":
             pos = ((anchor[0]+dx-ox)/w, (anchor[1]+dy-oy)/h)
             return replace(self, pos=pos, vector=(-dx/w, -dy/w))

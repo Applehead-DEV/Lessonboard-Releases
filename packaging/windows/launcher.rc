@@ -2,6 +2,7 @@
 #include "lessonboard-version.h"
 
 1 ICON "Lessonboard.ico"
+2 RCDATA "startup.png"
 
 VS_VERSION_INFO VERSIONINFO
  FILEVERSION LB_VERSION

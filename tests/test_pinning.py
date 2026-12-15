@@ -153,6 +153,33 @@ class PinTests(unittest.TestCase):
         self.w.undo()
         self.assertEqual(self.b.visible_items(), (src,))
 
+    def check_live_delete(self, kind):
+        tab, item = self.live(kind, width=.1)
+        tab.web.playing_audio.return_value = False
+        ed = self.editor
+        ed.controls.show()
+        ed.version.set_visible(kind is CalculatorItem)
+        ed.webbar.set_visible(kind is WebItem)
+        for width in (120, 800, 120):
+            ed._adapt_controls(width)
+            self.assertTrue(ed.delete_button.get_visible())
+            self.assertEqual(ed.delete_button.get_tooltip_text(), "Delete")
+            self.assertEqual(ed.delete_button.get_image().get_icon_name()[0], "user-trash-symbolic")
+            self.assertEqual(ed.controls.get_children()[-2:], [ed.delete_button, ed.more])
+            self.assertTrue(ed.pin_button.get_visible())
+        ed.delete_button.clicked()
+        self.assertIsNone(ed.active)
+        self.assertFalse(ed.controls.get_visible())
+        self.assertFalse(self.b.visible_items())
+        self.w.undo()
+        self.assertEqual(self.b.visible_items(), (item,))
+
+    def test_narrow_browser_delete_and_undo(self):
+        self.check_live_delete(WebItem)
+
+    def test_narrow_desmos_delete_and_undo(self):
+        self.check_live_delete(CalculatorItem)
+
     def test_narrow_browser_keeps_camera_and_restores_address(self):
         self.live(WebItem, width=.1)
         ed = self.editor

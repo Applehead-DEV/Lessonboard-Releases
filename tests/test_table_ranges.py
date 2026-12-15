@@ -177,6 +177,26 @@ class TableRangeTests(TestCase):
             self.assertIsNone(self.w.tables.item)
             self.assertEqual(self.b.selected_objects, {self.table})
 
+    def test_touch_uses_release_times_even_when_redraw_blocks_dispatch(self):
+        point = self.cell(1, 1)
+        with patch("canvas.monotonic", return_value=1.) as clock, \
+                patch("canvas.Gtk.get_current_event_time", return_value=0xfffffff0) as stamp:
+            self.drag(point, point, touch=True)
+            clock.return_value += 2
+            stamp.return_value = 84  # 100 ms later across the 32-bit GDK wrap.
+            self.drag(point, point, touch=True)
+        self.assertIs(self.w.tables.item, self.table)
+
+    def test_slow_taps_queued_together_do_not_open_the_editor(self):
+        point = self.cell(1, 1)
+        delay = self.b.get_settings().get_property("gtk-double-click-time")
+        with patch("canvas.monotonic", return_value=1.), \
+                patch("canvas.Gtk.get_current_event_time", return_value=100) as stamp:
+            self.drag(point, point, touch=True)
+            stamp.return_value += delay + 1
+            self.drag(point, point, touch=True)
+        self.assertIsNone(self.w.tables.item)
+
     def test_adjacent_cells_never_form_a_double_tap(self):
         x, y, width, height = self.table.cell_rect(self.b._geometry(), 1, 1)
         edge = x + width

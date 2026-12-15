@@ -1,8 +1,8 @@
-# Lessonboard 0.2.0
+# Lessonboard 0.3.0
 
 Lessonboard is free software under the GNU General Public License version 3. You may use, change and redistribute it under the terms in LICENSE. It comes without warranty. Third-party components retain their own licenses.
 
-[Source and build scripts for this release](https://github.com/Applehead-DEV/Lessonboard-Releases/tree/v0.2.0). Linux build instructions are in packaging/README.md. The Windows build recipe is in .github/workflows/windows.yml.
+[Source and build scripts for this release](https://github.com/Applehead-DEV/Lessonboard-Releases/tree/v0.3.0). Linux build instructions are in packaging/README.md. The Windows build recipe is in .github/workflows/windows.yml.
 
 ## Third-party sources and notices
 

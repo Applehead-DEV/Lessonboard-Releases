@@ -11,10 +11,9 @@ gi.require_version('PangoCairo', '1.0')
 from gi.repository import Pango, PangoCairo
 
 from codeitem import effective_theme
-from preferences import TABLE_LIMIT as LIMIT
+from preferences import MAX_TABLE_WIDTH as MAX_WIDTH, TABLE_LIMIT as LIMIT
 
 MAX_TEXT = 256
-MAX_WIDTH = 8
 _UNCHANGED = object()
 
 

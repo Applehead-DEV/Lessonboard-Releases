@@ -23,6 +23,7 @@ class Span:
     underline: bool = False
     color: str | None = None
     size: float | None = None
+    link: str | None = None
 
 
 def _rgb(color):
@@ -45,12 +46,13 @@ def _attributes(text, spans, scale):
             run.append(Pango.attr_weight_new(Pango.Weight.BOLD))
         if span.italic:
             run.append(Pango.attr_style_new(Pango.Style.ITALIC))
-        if span.underline:
+        if span.underline or span.link:
             run.append(Pango.attr_underline_new(Pango.Underline.SINGLE))
-        if span.color:
-            alpha = int(span.color[7:] or "ff", 16)
+        color = span.color or ("#247bc4" if span.link else None)
+        if color:
+            alpha = int(color[7:] or "ff", 16)
             run.append(Pango.attr_foreground_alpha_new(max(1, alpha * 257)))
-            run.append(Pango.attr_foreground_new(*(c * 257 for c in _rgb(span.color))))
+            run.append(Pango.attr_foreground_new(*(c * 257 for c in _rgb(color))))
         if span.size is not None:
             if not isfinite(span.size) or span.size <= 0:
                 raise ValueError("Expected a positive font size")
@@ -135,6 +137,22 @@ class TextItem:
     def contains(self, x, y, geometry):
         left, top, width, height = self.rect(geometry)
         return left - 3 <= x <= left + width + 3 and top - 3 <= y <= top + height + 3
+
+    def link_at(self, x, y, geometry):
+        if not any(span.link for span in self.spans):
+            return None
+        layout, left, top, _, _ = self.layout()
+        ox, oy, w, h = geometry
+        scale = w / self.fit_width * self.size / _LAYOUT_SIZE
+        inside, index, _ = layout.xy_to_index(
+            round(((x - ox - w * self.pos[0]) / scale + left) * Pango.SCALE),
+            round(((y - oy - h * self.pos[1]) / scale + top) * Pango.SCALE))
+        if inside:
+            # Pango returns a UTF-8 cluster offset, even for the right half
+            # of a glyph. Use that glyph rather than the nearest caret.
+            char = len(self.text.encode()[:index].decode())
+            return next((s.link for s in self.spans if s.start <= char < s.end), None)
+        return None
 
     def paint(self, cr, geometry):
         ox, oy, w, h = geometry

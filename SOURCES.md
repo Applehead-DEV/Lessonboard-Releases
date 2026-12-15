@@ -1,4 +1,4 @@
-# Dependency sources for Lessonboard 0.2.0
+# Dependency sources for Lessonboard 0.3.0
 
 ## Linux
 
@@ -40,7 +40,7 @@ Debian source packages and patches are linked below. See [media sources](media/R
 - [gpgme1.0 1.24.2-3+deb13u1](https://snapshot.debian.org/package/gpgme1.0/1.24.2-3%2Bdeb13u1/)
 - [graphite2 1.3.14-2+deb13u1](https://snapshot.debian.org/package/graphite2/1.3.14-2%2Bdeb13u1/)
 - [gsettings-desktop-schemas 48.0-1](https://snapshot.debian.org/package/gsettings-desktop-schemas/48.0-1/)
-- [gst-plugins-bad1.0 1.26.2-3+deb13u3](https://snapshot.debian.org/package/gst-plugins-bad1.0/1.26.2-3%2Bdeb13u3/)
+- [gst-plugins-bad1.0 1.26.2-3+deb13u4](https://snapshot.debian.org/package/gst-plugins-bad1.0/1.26.2-3%2Bdeb13u4/)
 - [gst-plugins-base1.0 1.26.2-1+deb13u3](https://snapshot.debian.org/package/gst-plugins-base1.0/1.26.2-1%2Bdeb13u3/)
 - [gstreamer1.0 1.26.2-2](https://snapshot.debian.org/package/gstreamer1.0/1.26.2-2/)
 - [gtk+3.0 3.24.49-3](https://snapshot.debian.org/package/gtk%2B3.0/3.24.49-3/)

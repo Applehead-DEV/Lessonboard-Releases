@@ -152,6 +152,38 @@ class BrowserTests(unittest.TestCase):
         tab.web._terminated()
         tab.terminated.assert_called_once()
 
+    def test_destroy_releases_webkit_view_before_worker_collection(self):
+        for browser in (True, False):
+            with self.subTest(browser=browser):
+                widget = Mock()
+                tab = Mock(browser=browser, disposed=False)
+                tab.web = web = WebKitView(Mock(), widget, tab)
+                pending = Mock()
+                web._keyboard_pending.add(pending)
+                on_destroy = next(call.args[1] for call in widget.connect.call_args_list
+                                  if call.args[0] == "destroy")
+                self.assertIs(web._current(), tab)
+                on_destroy(widget)
+                self.assertIsNone(web.widget)
+                self.assertIsNone(web._current())
+                pending.cancel.assert_called_once()
+                if browser:
+                    manager = widget.get_user_content_manager()
+                    manager.disconnect.assert_called_once_with(manager.connect.return_value)
+                    manager.unregister_script_message_handler_in_world.assert_called_once_with(
+                        "playback", "lessonboard-playback")
+
+    def test_window_destroy_releases_both_webkit_contexts(self):
+        window = Mock()
+        engine = WebKitEngine(window, Mock())
+        engine.browser, engine.calculators, engine.filters = Mock(), Mock(), Mock()
+        on_destroy = next(call.args[1] for call in window.connect.call_args_list
+                          if call.args[0] == "destroy")
+        on_destroy(window)
+        self.assertIsNone(engine.browser)
+        self.assertIsNone(engine.calculators)
+        self.assertIsNone(engine.filters)
+
     def test_separate_contexts_and_related_calculators(self):
         api, local, general = Mock(), Mock(), Mock()
         api.WebContext.new_ephemeral.side_effect = [local, general]

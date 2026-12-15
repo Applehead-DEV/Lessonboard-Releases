@@ -33,3 +33,14 @@ with open('Lessonboard.ico', 'wb') as stream:
         images.append(png)
         offset += len(png)
     stream.writelines(images)
+
+# Render the static vector once. The launcher composites the moving dot at
+# native display resolution without waiting for the Python runtime.
+import sys
+sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
+from splash import artwork
+loader = GdkPixbuf.PixbufLoader.new_with_type('svg')
+loader.set_size(896, 896)
+loader.write(artwork(source).encode())
+loader.close()
+loader.get_pixbuf().savev('startup.png', 'png', [], [])

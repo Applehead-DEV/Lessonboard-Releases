@@ -3,6 +3,7 @@ from dataclasses import dataclass, field, replace
 
 import cairo
 
+from documents import link_target
 from textlayer import TextItem
 from codeitem import CodeItem
 from lineitem import LineItem
@@ -32,6 +33,25 @@ class ImageItem:
     stretch_y: float = field(default=1, kw_only=True)
     flip_x: bool = field(default=False, kw_only=True)
     flip_y: bool = field(default=False, kw_only=True)
+
+    links: tuple = field(default=(), kw_only=True)  # Web links on the original PDF image.
+
+    def link_at(self, x, y, geometry):
+        if not self.links:
+            return None
+        for bounds in (geometry, clip_rect(self.group_clip, geometry) if self.group_clip else None):
+            if bounds:
+                left, top, w, h = bounds
+                if not (left <= x < left+w and top <= y < top+h):
+                    return None
+        left, top, w, h = self.rect(geometry)
+        if not (left <= x < left+w and top <= y < top+h):
+            return None
+        u, v = (x-left)/w, (y-top)/h
+        l, t, r, b = self.source_box
+        px = l + (1-u if self.flip_x else u) * (r-l)
+        py = t + (1-v if self.flip_y else v) * (b-t)
+        return link_target(self.links, px/self.surface.get_width(), py/self.surface.get_height())
 
     def oriented_box(self, box):
         """Map either way between displayed and original pixel coordinates."""

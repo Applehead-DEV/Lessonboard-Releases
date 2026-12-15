@@ -4,12 +4,15 @@ import math
 
 from gi.repository import Gdk, GLib, Gtk, Pango
 
+from imagecrop import ImageCrop
+from textlayer import handle_at
 from lessonclock import Clock, digits, now
-from movegrip import TOOL_SIZE, arrow_icon, move_handle
+from movegrip import HandleTouch, TOOL_SIZE, hover_hint, move_handle
 from timeralarm import chime
+from touchkeyboard import finger
 
 
-MIN_WIDTH = 1  # GTK allocations cannot be smaller than one logical pixel.
+MIN_WIDTH = 8  # Maintain a visible short side in both layouts.
 CARD_WIDTH, CARD_HEIGHT = 316, 368
 COMPACT_WIDTH, COMPACT_HEIGHT = 380, 56
 TOP_GRIP, BOTTOM_GRIP = 38, 28
@@ -19,15 +22,20 @@ def dimensions(compact):
     return (COMPACT_WIDTH, COMPACT_HEIGHT) if compact else (CARD_WIDTH, CARD_HEIGHT)
 
 
+def minimum_width(compact):
+    w, h = dimensions(compact)
+    return max(MIN_WIDTH, math.ceil(MIN_WIDTH*w/h))
+
+
 def timer_limit(overlay, compact=False):
     width, height = dimensions(compact)
-    return max(MIN_WIDTH, min(overlay.get_allocated_width(),
+    return max(minimum_width(compact), min(overlay.get_allocated_width(),
                               overlay.get_allocated_height() * width // height))
 
 
 def timer_height(width, compact=False):
     w, h = dimensions(compact)
-    return max(1, round(width * h / w))
+    return max(MIN_WIDTH, round(width * h / w))
 
 
 CSS = b"""
@@ -35,7 +43,7 @@ CSS = b"""
 .lesson .clock label, .lesson .clock-alert label { color: #edf5ff; font: bold 15px Sans; }
 .lesson .clock button, .lesson .clock-alert button {
  min-width: 40px; min-height: 40px; padding: 1px; border-radius: 2px; }
-.lesson .clock button, .lesson .clock-alert button, .lesson .clock .timer-move { color: #dfecf6; }
+.lesson .clock button, .lesson .clock-alert button { color: #dfecf6; }
 .lesson .clock button:hover, .lesson .clock-alert button:hover { background: #2b4155; }
 .lesson .clock button.pinned { color: #ffda45; background: #343931; }
 .lesson .clock button.play, .lesson .clock button.play:hover {
@@ -108,8 +116,20 @@ class Settings:
         duration = clock.duration if clock else prefs.timer_seconds
         volume = clock.volume if clock else prefs.timer_volume
         self.watch = bool(clock and clock.watch)
-        self.popup = Gtk.Popover.new(card if card else self.window.timer_button)
+        # GTK can leave a tooltip anchored to the emulated pointer after
+        # a tap. Its native window covers the first row and steals the next
+        # touch, which GTK interprets as clicking outside the popover.
+        anchor = card if card else self.window.timer_button
+        anchor.set_has_tooltip(False)
+        self.popup = Gtk.Popover.new(anchor)
+        if card:
+            # A Win32 modal grab can crash GTK on touch when Settings shrinks
+            # to stopwatch mode and closes. Dismiss on outside press instead.
+            self.popup.set_modal(False)
+        self.popup.set_transitions_enabled(False)
         self.popup.connect("closed", self.closed)
+        if not card:
+            self.keyboard_input = self.window.keyboard.watch(self.popup)
         if card:
             if card.x > 330:
                 self.popup.set_position(Gtk.PositionType.LEFT)
@@ -139,7 +159,14 @@ class Settings:
 
         fit_window(self.window, self.window.get_allocation())
         resize = self.window.connect("size-allocate", fit_window)
-        self.popup.connect("destroy", lambda *_: self.window.disconnect(resize))
+
+        def detach(*_):
+            if self.window.handler_is_connected(resize):
+                self.window.disconnect(resize)
+                anchor.set_has_tooltip(True)
+
+        self.detach = detach
+        self.popup.connect("destroy", detach)
         scroll.add(panel)
         self.popup.add(scroll)
         modes = Gtk.Box(spacing=4)
@@ -157,7 +184,12 @@ class Settings:
         self.entry.connect("activate", lambda *_: self.apply())
         panel.add(self.entry)
         self.options = Gtk.Box(orientation=Gtk.Orientation.VERTICAL, spacing=3)
-        panel.add(self.options)
+        # Keep mode buttons and the right-hand steppers aligned when
+        # switching modes next to an edge. Only the height should change.
+        self.mode_content = Gtk.Stack(hhomogeneous=True, vhomogeneous=False)
+        self.mode_content.add_named(self.options, "timer")
+        self.mode_content.add_named(Gtk.Box(), "stopwatch")
+        panel.add(self.mode_content)
         presets = Gtk.Box(homogeneous=True, spacing=4)
         self.options.add(presets)
         self.presets = {}
@@ -187,7 +219,7 @@ class Settings:
                                       self.remove), "danger")
             actions.add(self.delete)
             actions.add(action("view-restore" if card.compact else "window-minimize",
-                               "Expand" if card.compact else "Compact view", self.shrink))
+                               "Expand" if card.compact else "Compact view", self.request_shrink))
         actions.add(action("document-edit", "Rename", self.rename))
         self.accept = mark(Gtk.Button(hexpand=True), "accept")
         self.accept.connect("clicked", lambda *_: self.apply())
@@ -202,6 +234,18 @@ class Settings:
                 jump.set_tooltip_text(f"{other.title()} · {location}")
                 jump.connect("clicked", lambda _, target=other: self.find(target))
                 panel.add(jump)
+        # A rapid tap on the name while a panel control is fading can
+        # crash GTK 3 in popover allocation. Limit the workaround to this
+        # menu and preserve direct pressed feedback.
+        css = Gtk.CssProvider()
+        css.load_from_data(b"* { transition: none; animation: none; }")
+
+        def instant(widget):
+            widget.get_style_context().add_provider(css, Gtk.STYLE_PROVIDER_PRIORITY_APPLICATION + 1)
+            if isinstance(widget, Gtk.Container):
+                widget.foreach(instant)
+
+        instant(self.popup)
         self.popup.show_all()
         self.entry.set_visible(bool(self.entry.get_text()))
         self.set_mode(self.watch)
@@ -237,10 +281,19 @@ class Settings:
         title = "Stopwatch name" if watch else "Timer name"
         self.entry.set_placeholder_text(title)
         self.entry.set_tooltip_text(title)
-        self.options.set_visible(not watch)
+        self.mode_content.set_visible_child_name("stopwatch" if watch else "timer")
         for mode, control in enumerate(self.modes):
             mark(control, "choice", mode == watch)
         self.refresh()
+        self._settle_layout()
+
+    def _settle_layout(self):
+        # A popover can retain its old size until the next window redraw,
+        # moving Apply or the name field under an in-progress second tap.
+        # Allocate the new layout now, without spinning the event loop.
+        if self.popup.get_mapped():
+            self.window.queue_resize()
+            self.window.check_resize()
 
     def duration(self):
         return int(self.minutes.get_value()) * 60 + int(self.seconds.get_value())
@@ -274,11 +327,21 @@ class Settings:
 
     def rename(self):
         self.entry.show()
+        self._settle_layout()
         self.entry.grab_focus()
 
     def find(self, target):
         self.close()
         self.manager.find(target)
+
+    def request_shrink(self):
+        # Avoid unmapping the menu and resizing its parent in the middle of
+        # Win32 GTK's touch-release dispatch. Ignore a subsequently closed menu.
+        def apply():
+            if self.manager.settings is self and self.card in self.manager.cards:
+                self.shrink()
+            return False
+        GLib.idle_add(apply)
 
     def shrink(self):
         self.close()
@@ -311,11 +374,19 @@ class Settings:
 
     def close(self):
         self.popup.popdown()
+        self.detach()
 
     def closed(self, *_):
         if self.manager.settings is self:
             self.manager.settings = None
-        self.popup.destroy()
+        # GTK emits closed before releasing the modal grab. Let that finish
+        # before tearing down the popup or raising sibling input windows.
+        def dispose():
+            self.popup.destroy()
+            if not self.window.closed and self.card in self.manager.selected:
+                self.card.show_handle()
+            return False
+        GLib.idle_add(dispose)
 
 
 @dataclass(eq=False)
@@ -342,6 +413,9 @@ class Card(Gtk.EventBox):
         self.compact = False
         self.width = CARD_WIDTH
         self.other_width = None
+        self.crop = self.other_crop = (0., 0., 1., 1.)
+        self.last_frame = None
+        self.connect("size-allocate", self.frame_changed)
         self.x, self.y = 12, 12
         self.value = None
         mark(self, "clock")
@@ -349,19 +423,23 @@ class Card(Gtk.EventBox):
         # through the same scale. GTK button minimums never limit the clock.
         self.set_above_child(True)
         self.origin = self.pressed = self.hover = self.parked = None
-        self.connect("grab-broken-event", self.cancel_move)
         self.add_events(Gdk.EventMask.POINTER_MOTION_MASK | Gdk.EventMask.LEAVE_NOTIFY_MASK)
         self.set_has_tooltip(True)
+        hover_hint(self)
         self.connect("query-tooltip", self.tooltip)
         self.connect("button-press-event", self.begin)
         self.connect("motion-notify-event", self.move)
         self.connect("button-release-event", self.release)
         self.connect("leave-notify-event", self.left)
         self.connect("enter-notify-event", self.show_handle)
-        self.connect("unmap", self.hide_handle)
-        # This handle stays at toolbar size, even for a one-pixel clock.
+        self.connect("unmap", self.cancel_move)
+        self.quick = None
+        # Keep a full-size touch target even at the minimum clock size.
         self.hide_source = 0
         grip = self.floating_grip = mark(move_handle("Move"), "shape-appearance")
+        self.touch = HandleTouch(self.manager.window, self._begin_touch, self.move, self.release, self.cancel_move)
+        self.touch.watch(self, self.cancel_move)
+        self.touch.watch(grip, self.cancel_move)
         grip.set_no_show_all(True)
         grip.get_child().show()
         grip.add_events(Gdk.EventMask.BUTTON1_MOTION_MASK)
@@ -370,8 +448,14 @@ class Card(Gtk.EventBox):
         grip.connect("button-press-event", self.begin)
         grip.connect("motion-notify-event", self.move)
         grip.connect("button-release-event", self.release)
-        grip.connect("grab-broken-event", self.cancel_move)
         self.connect("destroy", lambda *_: grip.destroy())
+        trash = self.delete_button = mark(action("user-trash", "Delete", self.delete), "shape-appearance")
+        trash.set_size_request(TOOL_SIZE, TOOL_SIZE)
+        trash.get_image().show()
+        trash.set_no_show_all(True)
+        trash.connect("enter-notify-event", self.show_handle)
+        trash.connect("leave-notify-event", self.left)
+        self.connect("destroy", lambda *_: trash.destroy())
         # Compact buttons are mapped after the card. Keep their unscaled
         # input windows below the card's event layer even when remapped,
         # otherwise e.g. Pause can intercept a click on the scaled Expand.
@@ -388,17 +472,14 @@ class Card(Gtk.EventBox):
         self.top_grip = self.grip(TOP_GRIP)
         self.top_right_grip = self.grip(TOP_GRIP)
         head.add(self.top_grip)
-        title = Gtk.Box(spacing=5)
-        self.move_icon = mark(arrow_icon(), "timer-move")
-        self.move_icon.set_valign(Gtk.Align.CENTER)
-        title.add(self.move_icon)
-        title.pack_start(self.name, True, True, 0)
-        self.move_grip = title
+        # Keep the whole header draggable, even when the teacher hasn't
+        # named the clock. The floating handle is the only move icon.
+        self.move_grip = self.name
         self.move_grip.set_tooltip_text("Move")
         head.pack_start(self.move_grip, True, True, 0)
         self.small_play = action("media-playback-start", "Start", self.toggle)
         self.pin = action("view-pin", "Pin across pages", self.pin_here)
-        self.expand = action("view-restore", "Expand", lambda: self.set_compact(False))
+        self.expand = action("window-minimize", "Compact view", lambda: self.set_compact(not self.compact))
         self.more = action("view-more-horizontal", "Settings", lambda: manager.open(self))
         for button in (self.small_play, self.pin, self.expand, self.more):
             head.add(button)
@@ -453,67 +534,102 @@ class Card(Gtk.EventBox):
             GLib.source_remove(self.hide_source)
             self.hide_source = 0
 
+    def delete(self):
+        if self.manager.moving or self.origin:
+            return
+        if self in self.manager.selected:
+            self.manager.window.delete_selected_objects()
+        else:
+            self.manager.remove(self)
+
     def show_handle(self, *_):
         self.stop_hiding()
         if self.manager.moving or self.manager.settings or not self.get_mapped():
             return
-        if self.compact or self.get_allocated_width() < CARD_WIDTH:
-            other = self.manager.handle_card
-            if other is not None and other is not self:
-                other.hide_handle()
-            self.manager.handle_card = self
-            self.manager.window.overlay.reorder_overlay(self.floating_grip, -1)
-            self.floating_grip.show()
+        if self.manager.selected and self not in self.manager.selected and not self.pressed:
+            return
+        other = self.manager.handle_card
+        if other is not None and other is not self:
+            other.hide_handle()
+        self.manager.handle_card = self
+        self.manager.window.overlay.reorder_overlay(self.floating_grip, -1)
+        self.floating_grip.show()
+        # A mixed marquee already has one Delete button on the canvas strip.
+        if self in self.manager.selected and self.manager.window.board.selected_objects:
+            self.delete_button.hide()
+        else:
+            self.manager.window.overlay.reorder_overlay(self.delete_button, -1)
+            self.delete_button.show()
 
     def left(self, *_):
         self.highlight(None)
         self.stop_hiding()
-        if self.floating_grip.get_visible() and not self.origin:
+        if self.floating_grip.get_visible() and not self.origin and self not in self.manager.selected:
             self.hide_source = GLib.timeout_add(550, self.hide_handle)
 
     def hide_handle(self, *_):
         self.stop_hiding()
         self.floating_grip.hide()
+        self.delete_button.hide()
         if self.manager.handle_card is self:
             self.manager.handle_card = None
         return False
 
+    def frame_changed(self, *_):
+        if self in self.manager.selected:
+            frame = self.rect(None)
+            if self.last_frame != frame:
+                self.last_frame = frame
+                self.manager.window.board.queue_draw()
+
+    def source_size(self):
+        width = min(self.width, timer_limit(self.manager.window.overlay, self.compact))
+        return width, timer_height(width, self.compact)
+
+    def visible_size(self, width=None):
+        w, h = self.source_size() if width is None else (width, timer_height(width, self.compact))
+        l, t, r, b = self.crop
+        return max(MIN_WIDTH, round(w*(r-l))), max(MIN_WIDTH, round(h*(b-t)))
+
+    def rect(self, geometry):
+        # The clock and canvas share the overlay's coordinates. Give very
+        # small clocks room for distinct crop bars and resize handles.
+        w, h = self.visible_size()
+        return (self.x-max(9, (72-w)/2), self.y-max(9, (72-h)/2),
+                max(72, w+18), max(72, h+18))
+
+    def contains(self, x, y, geometry):
+        left, top, w, h = self.rect(geometry)
+        return left <= x <= left+w and top <= y <= top+h
+
     def scale(self):
-        width, height = self.get_allocated_width(), self.get_allocated_height()
-        # The requested design size is a minimum. Native themes can lay
-        # out wider or taller buttons, especially on Windows.
+        width, height = self.source_size()
+        # A native theme can lay out buttons larger than their design size.
         return (width / max(self.base_width, self.body.get_allocated_width()),
                 height / max(self.base_height, self.body.get_allocated_height()))
 
+    def crop_offset(self):
+        w, h = self.source_size()
+        return round(self.crop[0]*w), round(self.crop[1]*h)
+
     def do_draw(self, cr):
+        cr.save()
+        cr.rectangle(0, 0, self.get_allocated_width(), self.get_allocated_height())
+        cr.clip()
         Gtk.render_background(self.get_style_context(), cr, 0, 0,
                               self.get_allocated_width(), self.get_allocated_height())
-        cr.save()
+        x, y = self.crop_offset()
+        cr.translate(-x, -y)
         cr.scale(*self.scale())
         self.body.draw(cr)
         cr.restore()
-        # Draw above the scaled GTK body. Its children can be clipped
-        # outside the native event box when the timer is small.
-        width, height = self.get_allocated_width(), self.get_allocated_height()
-        side = min(8, width*.055, height*.38)
-        for grip, (left, top) in self.corners.items():
-            cr.save()
-            cr.translate(0 if left else width, 0 if top else height)
-            cr.scale(1 if left else -1, 1 if top else -1)
-            cr.translate(side*.23, side*.23)
-            cr.set_source_rgb(*((.36, .92, .82) if self.hover is grip else (.91, .95, 1)))
-            cr.move_to(0, 0)
-            cr.line_to(side, 0)
-            cr.line_to(0, side)
-            cr.close_path()
-            cr.fill()
-            cr.restore()
         return True
 
     def scaled_rect(self, control):
         sx, sy = self.scale()
         x, y = control.translate_coordinates(self.body, 0, 0) or (0, 0)
-        return (round(x*sx), round(y*sy), max(1, round(control.get_allocated_width()*sx)),
+        ox, oy = self.crop_offset()
+        return (round(x*sx)-ox, round(y*sy)-oy, max(1, round(control.get_allocated_width()*sx)),
                 max(1, round(control.get_allocated_height()*sy)))
 
     def target(self, x, y):
@@ -521,7 +637,9 @@ class Card(Gtk.EventBox):
         # The full view keeps the centre of each side free for moving.
         width, height = self.get_allocated_width(), self.get_allocated_height()
         top = y < height / 2
-        if self.compact or width < 12 or min(y, height-y) <= height * .14:
+        # Keep direct corner dragging as a fallback against a window edge.
+        if (self.crop == (0., 0., 1., 1.)
+                and (self.compact or width < 12 or min(y, height-y) <= height * .14)):
             span = TOP_GRIP if self.compact or top else BOTTOM_GRIP
             if width < 12 or min(x, width-x) <= (span + 6) * self.scale()[0]:
                 if x < width / 2:
@@ -564,8 +682,89 @@ class Card(Gtk.EventBox):
             control.set_state_flags(Gtk.StateFlags.PRELIGHT, False)
         self.queue_draw()
 
+    def quick_controls(self):
+        if self.compact:
+            return self.small_play, self.pin, self.expand, self.more
+        return self.reset, self.less, self.play, self.extra, self.pin, self.expand, self.more
+
+    def needs_choices(self, button, x, y):
+        # A finger on the face selects a small clock. A near miss between
+        # neighboring icons should never trigger an unintended action.
+        if self.scaled_rect(self.pin)[2] >= 40:
+            return False
+        if button is self.move_grip:
+            # Pointer selects on press, before a face tap can be recognized.
+            if self.dragging_grip:
+                return False
+            # Touch the header to reveal the grip. A face tap still offers
+            # the larger controls on a small countdown.
+            left, top, width, height = self.scaled_rect(self.move_grip)
+            return not (left <= x < left+width and top <= y < top+height)
+        if button in self.corners:
+            return self not in self.manager.selected
+        for control in self.quick_controls():
+            if control is button or not control.get_mapped():
+                continue
+            left, top, width, height = self.scaled_rect(control)
+            if abs(x-left-width/2) <= 9 and abs(y-top-height/2) <= 9:
+                return True
+        return False
+
+    def show_choices(self):
+        self.hide_handle()
+        self.set_has_tooltip(False)
+        popup = self.quick = Gtk.Popover.new(self)
+        popup.set_transitions_enabled(False)
+        popup.connect("destroy", lambda *_: self.set_has_tooltip(True))
+        row = Gtk.Box(spacing=4)
+        popup.add(row)
+        popup.connect("closed", lambda *_: popup.destroy())
+        popup.connect("destroy", lambda *_: setattr(self, "quick", None))
+
+        def activate(_, original):
+            popup.destroy()
+            if original.get_sensitive() and original.get_mapped():
+                original.clicked()
+
+        for control in self.quick_controls():
+            if control is self.more:
+                trash = action("user-trash", "Delete", self.delete)
+                trash.set_size_request(44, 44)
+                row.add(trash)
+            if control.get_mapped():
+                button = Gtk.Button()
+                button.set_size_request(44, 44)
+                button.connect("clicked", activate, control)
+                button.original = control
+                row.add(button)
+        self.update_choices()
+        popup.show_all()
+        popup.popup()
+
+    def update_choices(self):
+        # The countdown can reach zero while the strip is open.
+        if self.quick:
+            for button in self.quick.get_child().get_children():
+                original = getattr(button, "original", None)
+                if original is None:
+                    continue
+                if original.get_image():
+                    name = original.get_image().get_icon_name()[0]
+                    icon(button, name.removesuffix("-symbolic"), original.get_tooltip_text())
+                else:
+                    button.set_label(original.get_label())
+                    button.set_tooltip_text(original.get_tooltip_text())
+                button.set_sensitive(original.get_sensitive())
+
+    @property
+    def contact(self):
+        return self.touch.sequence
+
+    def _begin_touch(self, widget, event):
+        return self.origin is None and self.begin(widget, event)
+
     def begin(self, widget, event):
-        if event.button != 1:
+        if self.contact is not None or (event.type != Gdk.EventType.TOUCH_BEGIN and event.button != 1):
             return False
         window = self.manager.window
         if window.board.trash.active:
@@ -573,6 +772,13 @@ class Card(Gtk.EventBox):
         self.manager.raise_card(self)
         self.show_handle()
         self.pressed = self.move_grip if widget is self.floating_grip else self.target(event.x, event.y)
+        if window.tool == "pointer" and (self.pressed is self.move_grip or self.pressed in self.corners):
+            if self not in self.manager.selected:
+                window.board.clear_selection()
+                self.manager.select({self})
+            window.board.grab_focus()
+        self.touch_press = (event.x, event.y) if finger(event) else None
+        self.original_width = self.width
         if self.pressed is self.move_grip:
             self.dragging_grip = widget is self.floating_grip
             if self.dragging_grip:
@@ -584,7 +790,10 @@ class Card(Gtk.EventBox):
         return True
 
     def move(self, widget, event):
-        if not self.origin or not event.state & Gdk.ModifierType.BUTTON1_MASK:
+        if self.contact is not None and event.type != Gdk.EventType.TOUCH_UPDATE:
+            return True
+        if not self.origin or (event.type != Gdk.EventType.TOUCH_UPDATE
+                               and not event.state & Gdk.ModifierType.BUTTON1_MASK):
             if widget is self:
                 self.highlight(self.target(event.x, event.y))
             return False
@@ -593,7 +802,7 @@ class Card(Gtk.EventBox):
         if self.pressed in self.corners:
             from_left, from_top = self.corners[self.pressed]
             if width == MIN_WIDTH:
-                # Corners coincide at one pixel. Let any outward drag grow it.
+                # The smallest clock has overlapping grips. Allow recovery in either direction.
                 from_left, from_top = dx < 0, dy < 0
             # A thin strip should not amplify a small vertical wobble.
             if not self.compact:
@@ -618,6 +827,13 @@ class Card(Gtk.EventBox):
             self.x, self.y = round(self.origin[2]+dx), round(self.origin[3]+dy)
 
     def cancel_move(self, *_):
+        self.touch.reset()
+        if self.quick:
+            self.quick.destroy()
+        if self.origin and self.pressed in self.corners:
+            self.x, self.y = self.origin[2:4]
+            self.width = self.original_width
+            self.manager.window.overlay.queue_allocate()
         if self.manager.moving is self:
             self.manager.moving = None
             self.x, self.y = self.origin[2:4]
@@ -627,13 +843,16 @@ class Card(Gtk.EventBox):
         self.hide_handle()
 
     def release(self, widget, event):
+        if self.contact is not None:
+            return True
+        primary = event.type == Gdk.EventType.TOUCH_END or event.button == 1
         button = self.pressed
         self.stop_hiding()
-        if self.floating_grip.get_visible():
+        if self.floating_grip.get_visible() and self not in self.manager.selected:
             self.hide_source = GLib.timeout_add(1800, self.hide_handle)
         if button is self.move_grip and self.origin:
             x, y, left, top, _ = self.origin
-            if event.button == 1:
+            if primary:
                 self.track_move(event.x_root-x, event.y_root-y)
             if self.manager.moving is self:
                 self.manager.moving = None
@@ -645,10 +864,27 @@ class Card(Gtk.EventBox):
                     target()
                 else:
                     window.overlay.queue_allocate()
+                    if self in self.manager.selected:
+                        self.show_handle()
                 return True
+        released = self.target(event.x, event.y)
+        if self.origin and self.touch_press and primary:
+            dx, dy = event.x_root-self.origin[0], event.y_root-self.origin[1]
+            if self.width == self.original_width and max(abs(dx), abs(dy)) <= 8:
+                # Small buttons can be narrower than a fingertip. Keep a
+                # centred tap when lift drifts into an empty gap, never
+                # transfer it to a neighboring action or a resize corner.
+                if isinstance(button, Gtk.Button) and released is self.move_grip:
+                    released = button
+                if ((widget is self.floating_grip or released is button)
+                        and self.needs_choices(button, *self.touch_press)):
+                    self.pressed = self.origin = None
+                    self.show_choices()
+                    return True
         self.pressed = self.origin = None
-        if isinstance(button, Gtk.Button) and button.get_sensitive() and self.target(event.x, event.y) is button:
-            self.hide_handle()
+        if isinstance(button, Gtk.Button) and button.get_sensitive() and released is button:
+            if self not in self.manager.selected:
+                self.hide_handle()
             button.clicked()
         return True
 
@@ -661,19 +897,22 @@ class Card(Gtk.EventBox):
         # Clamp the position after computing the size. A clock against an edge
         # can still grow inward to fill the available height or width.
         overlay = self.manager.window.overlay
-        self.width = max(MIN_WIDTH, min(timer_limit(overlay, self.compact), width + delta))
+        l, t, r, b = self.crop
+        w, h = dimensions(self.compact)
+        floor = math.ceil(max(MIN_WIDTH/(r-l), MIN_WIDTH*w/(h*(b-t))))
+        self.width = min(timer_limit(overlay, self.compact), max(floor, width + delta))
         if from_left is None:
             from_left = from_top
-        self.x = left + (width - self.width if from_left else 0)
-        self.y = top
-        if from_top:
-            self.y += timer_height(width, self.compact) - timer_height(self.width, self.compact)
+        old_w, old_h = self.visible_size(width)
+        new_w, new_h = self.visible_size()
+        self.x = left + (old_w - new_w if from_left else 0)
+        self.y = top + (old_h - new_h if from_top else 0)
 
     def title(self):
         return self.clock.label or ("Stopwatch" if self.clock.watch else "Timer")
 
     def update_title(self):
-        self.name.set_text(digits(self.value) if self.compact else self.title())
+        self.name.set_text(digits(self.value) if self.compact else self.clock.label)
 
     def set_compact(self, compact):
         if self.compact != compact:
@@ -681,14 +920,17 @@ class Card(Gtk.EventBox):
             previous = self.width
             self.width = self.other_width if self.other_width is not None else min(previous, 176)
             self.other_width = previous
+            self.crop, self.other_crop = self.other_crop, self.crop
         self.compact = compact
+        self.width = max(self.width, minimum_width(compact))
         self.base_width, self.base_height = dimensions(compact)
         self.body.set_size_request(self.base_width, self.base_height)
         mark(self.name, "small-clock", compact)
         for item in (self.face, self.controls):
             item.set_visible(not compact)
-        for item in (self.small_play, self.expand):
-            item.set_visible(compact)
+        self.small_play.set_visible(compact)
+        icon(self.expand, "view-restore" if compact else "window-minimize",
+             "Expand" if compact else "Compact view")
         self.refresh(now())
         self.queue_resize()
 
@@ -732,6 +974,7 @@ class Card(Gtk.EventBox):
         self.less.set_visible(not clock.watch)
         self.less.set_sensitive(not finished)
         self.extra.set_visible(not clock.watch)
+        self.update_choices()
         self.queue_draw()
 
     def draw_face(self, area, cr):
@@ -773,10 +1016,78 @@ class Card(Gtk.EventBox):
         text(subtitle, max(.067, 10 / size), .145, False)
 
 
+class ClockFrame:
+    """Board-side handles for live overlay clocks, outside their GTK input windows."""
+    def __init__(self, manager):
+        self.manager = manager
+        self.drag = None
+
+    def paint(self, cr):
+        for card in self.manager.selected:
+            if card.get_mapped() and card is not self.manager.moving:
+                ImageCrop(card).paint_handles(cr, None)
+
+    def hit(self, x, y, touch=False):
+        radius = 15 if touch else 7
+        for card in reversed(self.manager.cards):
+            if card not in self.manager.selected or not card.get_mapped():
+                continue
+            edge = ImageCrop(card).hit(None, x, y, radius)
+            if edge and edge != "body":
+                return card, edge, True
+            grip = handle_at(card.rect(None), x, y, radius=radius, vertical=True)
+            if grip:
+                return card, grip, False
+
+    def begin(self, x, y, touch):
+        hit = self.hit(x, y, touch)
+        if hit is None or self.manager.moving or self.drag:
+            return False
+        card, edge, crop = hit
+        self.drag = (card, edge, crop, card.x, card.y, card.width, card.source_size(), card.crop)
+        return True
+
+    def move(self, dx, dy):
+        card, edge, crop, x, y, _, (w, h), original = self.drag
+        l, t, r, b = original
+        if crop:
+            # Always derive the clip from the press, so reversing direction
+            # restores hidden controls without accumulating rounding errors.
+            if edge == "w":
+                l = max(0, min(r-MIN_WIDTH/w, l+dx/w))
+            elif edge == "e":
+                r = min(1, max(l+MIN_WIDTH/w, r+dx/w))
+            elif edge == "n":
+                t = max(0, min(b-MIN_WIDTH/h, t+dy/h))
+            else:
+                b = min(1, max(t+MIN_WIDTH/h, b+dy/h))
+            card.x = x + round((l-original[0])*w)
+            card.y = y + round((t-original[1])*h)
+            card.crop = (l, t, r, b)
+            card.queue_draw()
+        else:
+            # Preserve the face aspect ratio, including on single-axis grips.
+            horizontal = (-dx if "w" in edge else dx)/(r-l) if edge not in ("n", "s") else 0
+            vertical = (-dy if "n" in edge else dy)*w/h/(b-t) if edge not in ("w", "e") else 0
+            delta = round(max(horizontal, vertical, key=abs))
+            card.resize_from(x, y, w, delta, "n" in edge, "w" in edge)
+        self.manager.window.overlay.queue_allocate()
+
+    def cancel(self):
+        if self.drag:
+            card, _, _, x, y, width, _, crop = self.drag
+            self.drag = None
+            card.x, card.y, card.width, card.crop = x, y, width, crop
+            card.queue_draw()
+            self.manager.window.overlay.queue_allocate()
+
+
 class Timers:
     def __init__(self, window):
         self.window = window
         self.cards = []
+        self.selected = set()
+        self.frame = ClockFrame(self)
         self.handle_card = None
         self.moving = None
         self.settings = None
@@ -786,6 +1097,60 @@ class Timers:
         self.alert = None
         self.expired = None
         window.overlay.connect("get-child-position", self.position)
+        self.outside = Gtk.GestureMultiPress.new(window)
+        self.outside.set_button(0)
+        self.outside.set_propagation_phase(Gtk.PropagationPhase.CAPTURE)
+        self.outside.connect("pressed", self.outside_settings)
+
+    def outside_settings(self, gesture, *_):
+        panel = self.settings
+        if panel is None or not panel.card:
+            return
+        event = gesture.get_last_event(gesture.get_current_sequence())
+        target = Gtk.get_event_widget(event) if event else None
+        if (target and target != panel.popup and not target.is_ancestor(panel.popup)
+                and not self.window.keyboard.owns(target)):
+            panel.close()
+            gesture.set_state(Gtk.EventSequenceState.CLAIMED)
+
+    def select(self, cards):
+        changed = self.selected ^ cards
+        if changed:
+            self.frame.cancel()
+            self.window.board.queue_draw()
+        self.selected = cards
+        for card in changed:
+            if card not in cards:
+                card.hide_handle()
+            card.queue_draw()
+        if cards:
+            owner = self.handle_card if self.handle_card in cards else next(c for c in self.cards if c in cards)
+            owner.show_handle()
+
+    def marquee(self, box):
+        # Session clocks are overlay children, never lesson or PDF objects.
+        if box is None:
+            if self.selected:
+                self.select(set())
+            return
+        left, top, right, bottom = box
+        hits = set()
+        for card in self.cards:
+            if card.parked or not card.get_mapped():
+                continue
+            pos = card.translate_coordinates(self.window.board, 0, 0)
+            if pos:
+                x, y = pos
+                if (x < right and y < bottom and x+card.get_allocated_width() > left
+                        and y+card.get_allocated_height() > top):
+                    hits.add(card)
+        self.select(self.selected | hits)
+
+    def nudge(self, dx, dy):
+        for card in self.selected:
+            card.x += dx
+            card.y += dy
+        self.window.overlay.queue_allocate()
 
     def page(self):
         return self.window.pages[self.window.index] if self.window.pages else None
@@ -796,6 +1161,8 @@ class Timers:
         if self.handle_card:
             self.handle_card.hide_handle()
         self.settings = Settings(self, card)
+        if self.window.reports:
+            self.window.reports.note("Clock settings")
         return self.settings
 
     def play(self, volume):
@@ -808,7 +1175,7 @@ class Timers:
     def position(self, overlay, child, rect):
         if not isinstance(child, Card):
             card = self.handle_card
-            if not card or child is not card.floating_grip:
+            if not card or child not in (card.floating_grip, card.delete_button):
                 return False
             x, y, w, h = self.window.visible_page_bounds()
             side = TOOL_SIZE
@@ -816,16 +1183,19 @@ class Timers:
                 # Keep the handle under the pointer when crossing the top edge.
                 rect.x, rect.y = card.x + card.grip_dx, card.y + card.grip_dy
             else:
-                above = card.y - side - 2
-                below = card.y + card.get_allocated_height() + 2
+                pad = max(16, (86-card.visible_size()[1])/2) if card in self.selected else 2
+                above = card.y - side - pad
+                below = card.y + card.visible_size()[1] + pad
                 top = above if above >= y or below+side > y+h else below
-                rect.x = round(max(x, min(x+w-side, card.x)))
+                toolbar = side * 2 + 3 if card.delete_button.get_visible() else side
+                rect.x = round(max(x, min(x+w-toolbar, card.x)))
                 rect.y = round(max(y, min(y+h-side, top)))
+            if child is card.delete_button:
+                rect.x += side + 3
             rect.width = rect.height = side
             return True
         w, h = overlay.get_allocated_width(), overlay.get_allocated_height()
-        width = min(child.width, timer_limit(overlay, child.compact))
-        height = min(h, timer_height(width, child.compact))
+        width, height = child.visible_size()
         rect.width, rect.height = width, height
         if child is self.moving:
             rect.x, rect.y = child.x, child.y
@@ -841,7 +1211,7 @@ class Timers:
 
     def start_size(self):
         # Only the starting size has a readability floor. The user can
-        # still resize to a single pixel or expand to the full viewport.
+        # still shrink to the visible minimum or fill the viewport.
         _, _, width, height = self.window.visible_page_bounds()
         return max(MIN_WIDTH, min(240, max(128, round(width/8)),
                                   int(width), int(height*CARD_WIDTH/CARD_HEIGHT)))
@@ -871,6 +1241,7 @@ class Timers:
         self.cards.append(card)
         overlay.add_overlay(card)
         overlay.add_overlay(card.floating_grip)
+        overlay.add_overlay(card.delete_button)
         clock.toggle(now())
         self.update()
         return card
@@ -885,8 +1256,7 @@ class Timers:
         if card not in self.cards or card.parked is not entry:
             return
         left, top, w, h = self.window.visible_page_bounds()
-        width = min(card.width, timer_limit(self.window.overlay, card.compact))
-        height = timer_height(width, card.compact)
+        width, height = card.visible_size()
         if point:
             card.x, card.y = point[0]-width/2, point[1]-height/2
         card.x = round(max(left, min(left+w-width, card.x)))
@@ -926,6 +1296,8 @@ class Timers:
 
     def remove(self, card):
         if card in self.cards:
+            if card in self.selected:
+                self.select(self.selected - {card})
             card.cancel_move()
             self.cards.remove(card)
             card.destroy()
@@ -940,6 +1312,8 @@ class Timers:
         for card in self.cards:
             card.cancel_move()
             card.destroy()
+        self.frame.drag = None
+        self.selected.clear()
         self.cards.clear()
         if not self.window.closed:
             self.window.park_tabs.sync()
@@ -958,6 +1332,8 @@ class Timers:
         at = now()
         if self.moving and self.page() is not self.current:
             self.moving.cancel_move()
+        if self.selected and self.page() is not self.current:
+            self.select(set())
         self.current = self.page()
         self.page_count = len(self.window.pages)
         volume, hidden, delay = 0, None, None
@@ -975,6 +1351,8 @@ class Timers:
                     delay = min(delay or 1, wait)
             if not visible and clock.state == "Time’s up" and not hidden:
                 hidden = card
+            if not visible and card in self.selected:
+                self.select(self.selected - {card})
             card.set_visible(visible)
             if visible and (force or card.value != clock.read(at)):
                 card.refresh(at)

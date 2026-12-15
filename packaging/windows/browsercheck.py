@@ -1,7 +1,10 @@
 """Run against the packaged browser with a local page and the real GTK loop."""
+from concurrent.futures import ThreadPoolExecutor
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from threading import Thread
+import base64
+import math
 import sys
 import time
 
@@ -31,19 +34,58 @@ class LocalLesson(BaseHTTPRequestHandler):
         self.send_response(200)
         self.send_header('Content-Type', 'text/html')
         self.end_headers()
+        # Use a local VP9 file for the decode test. It contains a luminance
+        # counter at (65%,35%) that changes on every frame of a 30 fps clip.
+        clip = Path(__file__).with_name('motion.webm')
+        data = base64.b64encode(clip.read_bytes()) if clip.is_file() else b''
         self.wfile.write(b'''<!doctype html><body style="margin:0;background:#112233">
         <style>canvas{display:none}video{position:fixed;inset:0;width:100%%;height:100%%;object-fit:fill}</style>
-        <canvas id="c" width="300" height="160"></canvas><video muted autoplay playsinline></video>
+        <canvas id="c" width="1280" height="720"></canvas><video muted autoplay playsinline></video>
         <script>
-        const ctx=c.getContext('2d');
-        let i=0;
-        setInterval(()=>{ctx.fillStyle='hsl('+(i+=15)+' 85%% 50%%)';ctx.fillRect(0,0,300,160)},60);
-        document.querySelector('video').srcObject=c.captureStream(12);
+        const movie="%s", player=document.querySelector("video");
+        if (movie) {
+            player.loop=true;
+            player.src="data:video/webm;base64,"+movie;
+        } else {
+        // Pan a detailed texture to exercise PNG compression without generating
+        // new noise in JavaScript on every frame.
+        const ctx=c.getContext('2d'), texture=document.createElement('canvas');
+        texture.width=2*c.width;
+        texture.height=c.height;
+        const source=texture.getContext('2d'), pixels=source.createImageData(c.width,c.height);
+        let seed=1;
+        for (let i=0;i<pixels.data.length;i+=4) {
+            seed=(Math.imul(seed,1664525)+1013904223)>>>0;
+            pixels.data[i]=seed>>>24;
+            pixels.data[i+1]=(seed>>>16)&255;
+            pixels.data[i+2]=(seed>>>8)&255;
+            pixels.data[i+3]=255;
+        }
+        source.putImageData(pixels,0,0);
+        source.putImageData(pixels,c.width,0);
+        const stream=c.captureStream(30), track=stream.getVideoTracks()[0];
+        document.querySelector('video').srcObject=stream;
+        let last=-1;
+        function render(now) {
+            requestAnimationFrame(render);
+            const frame=Math.floor(now*30/1000);
+            if (frame===last) return;
+            last=frame;
+            ctx.drawImage(texture,-((frame*7)%%c.width),0);
+            // Large solid swatches survive scaling and video color conversion.
+            ctx.fillStyle='rgb('+(32+24*(frame&7))+','+(32+24*((frame>>3)&7))+','+
+                          (32+24*((frame>>6)&7))+')';
+            ctx.fillRect(768,216,128,72);
+            ctx.fillRect(576,324,128,72);
+            track.requestFrame();
+        }
+        requestAnimationFrame(render);
+        }
         document.body.onclick=()=>{
             document.body.style.background='#33aa22';
             history.pushState(null,'','/external?q=lesson%%20one&page=2#clicked');
         };
-        </script><script src="http://localhost:%d/probe.js"></script>''' % self.server.server_port)
+        </script><script src="http://localhost:%d/probe.js"></script>''' % (data, self.server.server_port))
 
 
 def wait(condition, seconds=20):
@@ -80,28 +122,89 @@ def check_playback(window, tab):
     scale = board.get_scale_factor()
 
     def point(u, v):
-        return round((ox+x+width*u)*scale), round((oy+y+height*v)*scale)
+        # Zoom changes the viewport. Probe the same source pixels throughout.
+        left, top, w, h = item.viewport(board._geometry())[0]
+        return round((ox+left+w*u)*scale), round((oy+top+h*v)*scale)
 
-    def sample(u, v):
+    # The VP9 fixture itself contains pure magenta around the sample point.
+    # Use a marker absent from that region in every frame (RGB = COLORREF here).
+    ink_pixel = 0xab39ab
+    marker = (0xab/255, 0x39/255, 0xab/255)
+
+    def sample(motion, center):
+        # Poll the desktop independently of the GTK event loop. A slow PNG
+        # decode on the UI thread mustn't set the pace of the measurement.
         dc = user.GetDC(None)
+        assert dc
+        readings, marks = [], set()
         try:
-            return gdi.GetPixel(dc, *point(u, v))
+            while True:
+                color = gdi.GetPixel(dc, *motion)
+                now = time.perf_counter_ns()
+                assert color != 0xffffffff, "Desktop pixel unavailable"
+                readings.append((now, color))
+                if len(readings) % 8 == 1:
+                    mark = gdi.GetPixel(dc, *center)
+                    assert mark != 0xffffffff, "Ink pixel unavailable"
+                    marks.add(mark)
+                if now - readings[0][0] >= 4_000_000_000:
+                    return readings, marks
+                time.sleep(.006)
         finally:
             user.ReleaseDC(None, dc)
 
-    def moving(label):
-        pause(.35)
-        colors = set()
-        marks = []
-        for _ in range(12):
-            colors.add(sample(.65, .35))
-            marks.append(sample(.5, .5))
-            pause(.11)
-        print(label, "visible video colors", len(colors), [hex(c) for c in sorted(colors)[:4]],
-              "playing", tab.playing, "passive", tab in editor.playback)
-        assert len(colors) >= 3, label
-        assert not tab.web.muted and tab.playing
-        return marks
+    def measure(label, *, passive=False, ink=False, drawing=False):
+        pause(.6)
+        captures, uploads = tab.web.captures, tab.web.uploads
+        with ThreadPoolExecutor(max_workers=1) as worker:
+            future = worker.submit(sample, point(.65, .35), point(.5, .5))
+            if drawing:
+                assert user.SetCursorPos(*point(.24,.76))
+                pause(.035)
+                user.mouse_event(2, 0, 0, 0, 0)
+                try:
+                    start = time.monotonic()
+                    while not future.done():
+                        elapsed = time.monotonic()-start
+                        assert elapsed < 10
+                        assert user.SetCursorPos(*point(.24 + elapsed*.13, .76 + .055*math.sin(elapsed*12)))
+                        pause(.016)
+                finally:
+                    user.mouse_event(4, 0, 0, 0, 0)
+                pause(.2)
+                assert isinstance(board._strokes[-1], Stroke) and len(board._strokes[-1].points)>8
+                print("Drawing samples", len(board._strokes[-1].points))
+            else:
+                wait(future.done)
+            readings, marks = future.result()
+        start, end = readings[0][0], readings[-1][0]
+        seconds = (end-start)/1e9
+        paired = list(zip(readings, readings[1:]))
+        changes = [t for (_, a), (t, b) in paired if a != b]
+        # Count leading and trailing freezes too, including a fully frozen run.
+        gaps = [b-a for a, b in zip([start]+changes, changes+[end])]
+        poll_gap = max(b-a for (a, _), (b, _) in paired)
+        print(f"{path} | {label} | {len(changes)/seconds:.1f} visible changes/s "
+              f"({len(changes)} in {seconds:.2f}s), "
+              f"{sum(g >= 100_000_000 for g in gaps)} stalls >=100ms, "
+              f"longest hold {max(gaps)/1e6:.0f}ms, "
+              f"polling {(len(readings)-1)/seconds:.1f} Hz "
+              f"(max gap {poll_gap/1e6:.0f}ms), ink {ink_pixel in marks}, "
+              f"captures {tab.web.captures-captures}, uploads {tab.web.uploads-uploads}")
+        assert len({color for _, color in readings}) >= 3, label
+        assert not tab.web.muted and tab.playing, label
+        assert editor.active is (None if passive else tab), label
+        assert (tab in editor.playback) == passive, label
+        if passive:
+            assert tab.web.direct == (not force_png), label
+            assert bool(tab.web.tick) == force_png, label
+            if not force_png:
+                assert tab.web.captures == captures, label
+        if ink:
+            assert marks == {ink_pixel}, (label, marks)
+        else:
+            assert ink_pixel not in marks, label
+        return len(changes) / seconds
 
     def click(px, py, count=1):
         assert user.SetCursorPos(px, py)
@@ -112,37 +215,37 @@ def check_playback(window, tab):
             pause(.06)
 
     print("Browser", x, y, width, height, "board origin", ox, oy, "scale", scale)
-    moving("Interactive")
-    # Windows queues mouse input. Pump GTK until each gesture takes effect
-    # without sending another click or changing the editor state ourselves.
-    assert editor.active is tab
-    click(round((ox+6)*scale), round((oy+6)*scale))
-    wait(lambda: editor.active is None and tab in editor.playback, seconds=3)
-    moving("Clicked outside")
-    window.select_tool("pen")
     left, top, pw, ph = board._geometry()
 
     def pos(u):
         return (x+width*u-left)/pw, (y+height*.5-top)/ph
 
-    board.insert_items([], [Stroke((1, 0, 1), .015, [pos(.16), pos(.84)])])
-    assert set(moving("Under ink")) == {0xff00ff}
-    assert tab.web.tick
-    board.set_zoom(1.25)
-    assert set(moving("Zoomed under ink")) == {0xff00ff}
-    board.set_zoom(1)
-    window.undo()
-    window.select_tool("pointer")
-    pause(.2)
-    assert editor.active is None and tab in editor.playback
-    click(*point(.45, .4), count=2)
-    wait(lambda: editor.active is tab and tab not in editor.playback, seconds=3)
-    print("Reopened", editor.active is tab)
-    moving("After double click")
+    print("Local VP9" if Path(__file__).with_name('motion.webm').is_file() else "Canvas stream")
+    for force_png, path in ((True, "PNG"), (False, "DirectComposition")):
+        tab.web.force_png = force_png
+        active_rate = measure("interactive")
+        # Let Windows deliver the real gestures before checking the result.
+        click(round((ox+6)*scale), round((oy+6)*scale))
+        wait(lambda: editor.active is None and tab in editor.playback, seconds=3)
+        passive_rate = measure("clicked outside", passive=True)
+        window.select_tool("pen")
+        board.insert_items([], [Stroke(marker, .015, [pos(.16), pos(.84)])])
+        measure("under ink", passive=True, ink=True)
+        drawing_rate = measure("drawing", passive=True, ink=True, drawing=True)
+        window.undo()
+        board.set_zoom(1.25)
+        measure("zoomed under ink", passive=True, ink=True)
+        board.set_zoom(1)
+        window.undo()
+        window.select_tool("pointer")
+        measure("after undo", passive=True)
+        click(*point(.45, .4), count=2)
+        wait(lambda: editor.active is tab and tab not in editor.playback, seconds=3)
+        measure("reopened")
+        if not force_png:
+            assert min(passive_rate, drawing_rate) >= active_rate * .75, "Playback slowed after deselection"
     window.pen_button.clicked()
-    assert 0xff00ff not in moving("Back to drawing")
-    assert tab in editor.playback
-    assert tab.web.tick
+    measure("back to drawing", passive=True)
     window.set_keep_above(False)
 
 

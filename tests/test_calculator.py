@@ -20,6 +20,37 @@ from pageitems import CalculatorItem, ImageItem, WebItem
 
 
 class GeometryTests(unittest.TestCase):
+    def test_preview_is_scoped_to_a_single_inactive_web_drag(self):
+        from types import SimpleNamespace
+        from dataclasses import replace
+        from canvas import BoardCanvas
+        from selection import Gesture
+        frame = 0, 0, 600, 360
+        item = WebItem.centered(frame, frame[2:])
+        cr = cairo.Context(cairo.ImageSurface(cairo.FORMAT_ARGB32, 600, 360))
+        drag = Gesture((100, 100), "move", item, False, moving=True)
+        board = SimpleNamespace(crop=None, calculator_frame=None, playback_layer=None,
+                                selected_objects={item}, get_scale_factor=lambda: 1)
+
+        def paint(current=item, geometry=frame):
+            return BoardCanvas._paint_web_drag(board, cr, geometry, current, drag)
+
+        self.assertTrue(paint())
+        old = drag.web_preview[1]
+        self.assertTrue(paint(replace(item, pos=(.1, .1))))
+        self.assertIs(drag.web_preview[1], old)
+        item.key.frame_revision += 1
+        self.assertTrue(paint())
+        self.assertIsNot(drag.web_preview[1], old)
+        self.assertFalse(paint(geometry=(0, 0, 8000, 8000)))
+        self.assertFalse(paint(replace(item, crop=(0, 0, 100, 100))))
+        self.assertFalse(paint(replace(item, group_id="mixed")))
+        board.playback_layer = object()
+        self.assertFalse(paint())
+        board.playback_layer = None
+        drag.action = "se"
+        self.assertFalse(paint())
+
     def test_centered_in_visible_part_of_page(self):
         geo = -800, -200, 2450, 1380
         item = CalculatorItem.centered(geo, (700, 510))
@@ -428,6 +459,34 @@ class CalculatorTests(unittest.TestCase):
         self.assertNotIn(tab, editor.playback)
         self.assertFalse(editor.media_layer.get_visible())
         tab.capture.assert_called_with()
+
+    def test_direct_playback_uploads_on_damage_without_covering_the_host(self):
+        board, editor = self.w.board, self.w.calculator
+        item = WebItem.centered(board._geometry(), board._size())
+        board.insert_items((item,))
+        tab = Mock(browser=True, ready=True, playing=True, host=Gtk.Stack())
+        tab.web.direct = True
+        tab.view.get_scale_factor.return_value = 1
+        tab.page.return_value = self.w.pages[0]
+        editor.overlay.add_overlay(tab.host)
+        editor.tabs[item.key] = tab
+        editor.playback.add(tab)
+        editor.sync_playback()
+        self.assertIs(board.playback_layer, editor)
+        self.assertIsNone(editor.media_layer)
+        board.queue_draw_area(0, 0, 5, 5)
+        board.queue_draw()
+        for _ in range(50):
+            if not editor.ink_pending:
+                break
+            Gtk.main_iteration_do(False)
+        tab.web.paint_overlay.assert_called_once()
+        self.assertFalse(tab.web.paint_overlay.call_args.args[1])
+        board.queue_draw()
+        editor.end_playback(tab)
+        self.assertIsNone(board.playback_layer)
+        editor._upload_ink()
+        tab.web.paint_overlay.assert_called_once()
 
     def test_inactive_nonplaying_web_page_still_uses_a_snapshot(self):
         self.w.select_tool("pointer")

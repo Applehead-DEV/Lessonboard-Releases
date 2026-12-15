@@ -160,6 +160,8 @@ class RGBDialog(Gtk.Dialog):
     def __init__(self, parent, initial, on_accept, *, alpha=True):
         super().__init__(title="Pen color", transient_for=parent,
                          modal=True, destroy_with_parent=True)
+        from touchkeyboard import TouchKeyboard
+        self.keyboard = TouchKeyboard(self, parent)
         cancel = icon_button("window-close-symbolic", "Cancel")
         select = icon_button("object-select-symbolic", "Select")
         select.set_can_default(True)

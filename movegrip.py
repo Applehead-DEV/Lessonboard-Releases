@@ -50,15 +50,121 @@ def arrow_icon(size=20):
     return icon
 
 
+def block_drag_hint(widget):
+    # A GTK tooltip is its own window. Hide an existing mouse hint as soon
+    # as a drag begins, including presses claimed by an ancestor gesture.
+    if getattr(widget, "_hint_hover", False):
+        widget._hint_hover = False
+        if widget.get_mapped():
+            widget.trigger_tooltip_query()
+
+
+def _hint_input(widget, event):
+    if event.type == Gdk.EventType.MOTION_NOTIFY:
+        source = event.get_source_device()
+        if (source and source.get_source() != Gdk.InputSource.TOUCHSCREEN
+                and not event.get_pointer_emulated()
+                and not event.state & Gdk.ModifierType.BUTTON1_MASK):
+            widget._hint_hover = True
+        else:
+            block_drag_hint(widget)
+    elif event.type in (Gdk.EventType.TOUCH_BEGIN, Gdk.EventType.BUTTON_PRESS,
+                        Gdk.EventType.TOUCH_END, Gdk.EventType.TOUCH_CANCEL,
+                        Gdk.EventType.LEAVE_NOTIFY):
+        block_drag_hint(widget)
+    return False
+
+
+def _drag_hint(widget, x, y, keyboard, tooltip):
+    if not keyboard and (not widget._hint_hover or
+                         getattr(widget.get_toplevel(), "handle_touch", None)):
+        widget.stop_emission_by_name("query-tooltip")
+    return False
+
+
+def hover_hint(widget):
+    """Show the existing label only after genuine, button-free pointer motion."""
+    widget._hint_hover = False
+    widget.add_events(Gdk.EventMask.POINTER_MOTION_MASK | Gdk.EventMask.LEAVE_NOTIFY_MASK)
+    widget.connect("event", _hint_input)
+    widget.connect("query-tooltip", _drag_hint)
+
+
 def move_handle(label):
     grip = Gtk.EventBox()
     grip.set_size_request(TOOL_SIZE, TOOL_SIZE)
     grip.add(arrow_icon())
     grip.set_tooltip_text(label)
+    hover_hint(grip)
     grip.get_accessible().set_name(label)
     grip.connect("realize", lambda widget: widget.get_window().set_cursor(
         Gdk.Cursor.new_from_name(widget.get_display(), "move")))
     return grip
+
+
+class HandleTouch:
+    """One direct touch owns the window's move handles until release or interruption.
+
+    The board still handles pinch and ink, and GTK handles ordinary buttons.
+    As in Xournal++'s InputContext, a GTK grab can divert the eventual touch
+    end to another widget. Cancel the original interaction when shadowed.
+    """
+    def __init__(self, window, begin, update, end, cancel):
+        self.window = window
+        self.begin, self.update, self.end, self.cancel = begin, update, end, cancel
+        self.source = self.sequence = None
+
+    def watch(self, widget, mouse_cancel=None):
+        widget.add_events(Gdk.EventMask.TOUCH_MASK)
+        widget.connect("touch-event", self)
+        widget.connect("grab-notify", self._grab_changed)
+        widget.connect("unmap", self.interrupt)
+        widget.connect("grab-broken-event", self._broken, mouse_cancel)
+
+    def _broken(self, widget, event, mouse_cancel):
+        if self.sequence is not None:
+            self.interrupt(widget)
+        elif mouse_cancel:
+            mouse_cancel()
+        return False
+
+    def _grab_changed(self, widget, was_shadowed):
+        if not was_shadowed:
+            self.interrupt(widget)
+
+    def reset(self):
+        if self.window.handle_touch is self:
+            self.window.handle_touch = None
+        self.source = self.sequence = None
+
+    def interrupt(self, widget=None, *_):
+        if self.sequence is not None and (widget is None or widget is self.source):
+            self.reset()
+            self.cancel()
+        return False
+
+    def __call__(self, widget, event):
+        if event.type == Gdk.EventType.TOUCH_BEGIN:
+            owner = self.window.handle_touch
+            # A fresh press reusing an active contact means its lift was lost.
+            # Leave a different finger or a replay of the same press alone.
+            stamp = getattr(event, "time", None)
+            if owner is not None and owner.sequence == event.sequence and stamp != owner.started_at:
+                owner.interrupt()
+            if self.window.handle_touch is None and self.begin(widget, event):
+                self.started_at = stamp
+                self.source, self.sequence = widget, event.sequence
+                self.window.handle_touch = self
+        elif widget is self.source and self.sequence is not None and event.sequence == self.sequence:
+            if event.type == Gdk.EventType.TOUCH_CANCEL:
+                self.interrupt()
+            elif event.type == Gdk.EventType.TOUCH_END:
+                # A drop can unmap the grip or open a modal popover.
+                self.reset()
+                self.end(widget, event)
+            elif event.type == Gdk.EventType.TOUCH_UPDATE:
+                self.update(widget, event)
+        return True
 
 
 class SelectionMover:
@@ -69,18 +175,29 @@ class SelectionMover:
         self.drag = self.offset = None
         self.grip = move_handle("Move selection")
         self.grip.add_events(Gdk.EventMask.BUTTON1_MOTION_MASK)
+        self.touch = HandleTouch(window, self._begin_touch, self.move, self._end_touch, self.cancel)
+        self.touch.watch(self.grip, self.cancel)
         self.grip.connect("button-press-event", self.begin)
-        self.grip.connect("motion-notify-event", self.move)
+        self.grip.connect("motion-notify-event", self.pointer_move)
         self.grip.connect("button-release-event", self.end)
-        self.grip.connect("grab-broken-event", self.cancel)
 
     @property
     def active(self):
         return self.drag is not None and self.board._selection.drag is self.drag
 
+    def _begin_touch(self, widget, event):
+        return not self.active and self._begin(event)
+
+    def _end_touch(self, widget, event):
+        if self.active:
+            self._end(widget, event)
+
     def begin(self, widget, event):
-        if event.button != 1 or self.active:
+        if event.button != 1 or self.active or self.touch.sequence is not None:
             return False
+        return self._begin(event)
+
+    def _begin(self, event):
         from selection import Gesture
         self.window.tables.finish()
         code = self.window.code_editor
@@ -95,6 +212,11 @@ class SelectionMover:
         left, top, *_ = code.rect if self.editor else self.board.selection_rect()
         self.offset = x - left, y - top
         return True
+
+    def pointer_move(self, widget, event):
+        if self.touch.sequence is not None:
+            return True
+        return self.move(widget, event)
 
     def move(self, widget, event):
         if not self.active:
@@ -119,14 +241,39 @@ class SelectionMover:
             self.board._selection.move(dx, dy)
             if self.board.selected_text:
                 self.window.text_overlay.reposition()
-        # The canvas queues a repaint for the preview. GTK also needs a
-        # layout pass to move the sibling toolbar in the same frame.
-        self.window.overlay.queue_allocate()
+        if self.editor or not self._move_toolbar():
+            self.window.overlay.queue_allocate()
+        return True
+
+    def _move_toolbar(self):
+        # Relaying out the whole overlay can invalidate all four fullscreen
+        # bars. Move just the grip's overlay child for a simple translation.
+        if not self.drag.moving or not (self.board.selected_image or self.board.selected_shape):
+            return False
+        host, overlay = self.window.selection_host, self.window.overlay
+        slot = host.get_parent_window()
+        if (not host.get_mapped() or not slot or slot == overlay.get_window()
+                or slot.get_parent() != overlay.get_window() or host.get_window().get_parent() != slot):
+            return False
+        rect = host.get_allocation()
+        if not self.window.position_selection_controls(overlay, host, rect):
+            return False
+        if (rect.width, rect.height) != (slot.get_width(), slot.get_height()):
+            return False
+        # Translate by the displacement so windowed toolbar margins are kept.
+        origin = host.translate_coordinates(overlay, 0, 0)
+        if origin is None:
+            return False
+        x, y = slot.get_position()
+        slot.move(x + rect.x - origin[0], y + rect.y - origin[1])
         return True
 
     def end(self, widget, event):
-        if not self.active or event.button != 1:
+        if not self.active or event.button != 1 or self.touch.sequence is not None:
             return False
+        return self._end(widget, event)
+
+    def _end(self, widget, event):
         self.move(widget, event)
         drag, self.drag = self.drag, None
         if self.editor:
@@ -147,6 +294,7 @@ class SelectionMover:
         return True
 
     def cancel(self, *_):
+        self.touch.reset()
         if self.active:
             if self.editor and self.editor.active and self.drag.moving:
                 self.editor.draft = self.original

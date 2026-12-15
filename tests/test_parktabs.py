@@ -87,8 +87,10 @@ class ParkTabTests(unittest.TestCase):
         w.park_tabs = self.tabs
         w.prefs = SimpleNamespace(toolbar="left")
         w.header, w.footer, w.tools = Gtk.Box(), Gtk.Box(), Gtk.Box()
+        w.page_sidebar = SimpleNamespace(rail=Gtk.Box(), opened=False)
         bars = FullscreenBars(w, lambda _: Gtk.Image())
         bars.frames[w.tools] = Gtk.EventBox()
+        bars.frames[w.page_sidebar.rail] = Gtk.EventBox()
         self.assertFalse(any(bars._near_bars(300, 1)))
         self.assertTrue(bars._near_bars(245, 1)[0])
         w.header.show()

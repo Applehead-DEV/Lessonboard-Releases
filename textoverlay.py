@@ -7,20 +7,21 @@ import gi
 gi.require_version("Gtk", "3.0")
 from gi.repository import Gdk, GLib, Gtk
 
-from movegrip import move_handle, size_buttons, toolbar_side
+from touchkeyboard import finger_gesture, is_cursor_handle
+from movegrip import block_drag_hint, move_handle, size_buttons, toolbar_side
 from texteditor import InlineTextControls
 from textlayer import TEXT_CURSORS, Span, TextDrag, edit_frame_action, paint_selection
 
 
 class PageTextOverlay:
-    def __init__(self, window):
+    def __init__(self, window, local_icon):
         self.window = window
         self.board = window.board
         self.overlay = window.overlay
         self.original = None
         self.item = None
         self.scale = None
-        self.controls = InlineTextControls(window, self.changed, self.finish)
+        self.controls = InlineTextControls(window, self.changed, self.finish, local_icon)
         self.view = self.controls.view
         self.drag = None
         self.cursor_window = None
@@ -121,11 +122,12 @@ class PageTextOverlay:
             event = gesture.get_last_event(gesture.get_current_sequence())
             target = Gtk.get_event_widget(event) if event else None
             if target is self.grip:
+                block_drag_hint(target)
                 self.drag = TextDrag(self.item, self.item.pos, (x, y), "body")
                 gesture.set_state(Gtk.EventSequenceState.CLAIMED)
                 return
             if target in (self.view, self.board, self.outline, self.overlay):
-                radius = 16 if gesture.get_current_sequence() is not None else 7
+                radius = 16 if finger_gesture(gesture) else 7
                 action = edit_frame_action(self.board.text_rect(self.item), x, y, radius)
                 if action:
                     self.drag = TextDrag(self.item, self.item.pos, (x, y), action)
@@ -174,6 +176,8 @@ class PageTextOverlay:
             return
         event = gesture.get_last_event(gesture.get_current_sequence())
         target = Gtk.get_event_widget(event) if event else None
+        if self.window.keyboard.owns(target) or is_cursor_handle(target):
+            return
         if target is self.overlay:
             point = self.window.translate_coordinates(self.overlay, round(x), round(y))
             if point and edit_frame_action(self.board.text_rect(self.item), *point):
@@ -182,9 +186,14 @@ class PageTextOverlay:
             return
         # GTK gives the overflow palette and its alignment menu separate windows.
         while target:
-            if target in (self.frame, self.controls.popup, self.view):
+            if target in (self.frame, self.controls.popup, self.controls.link_popup, self.view):
                 return
-            target = target.get_attach_widget() if isinstance(target, Gtk.Menu) else target.get_parent()
+            if isinstance(target, Gtk.Popover):
+                target = target.get_relative_to()
+            elif isinstance(target, Gtk.Menu):
+                target = target.get_attach_widget()
+            else:
+                target = target.get_parent()
         self.finish(deselect=True, focus=False)
 
     def position_child(self, overlay, child, allocation):
@@ -217,7 +226,7 @@ class PageTextOverlay:
         if not visible and self.drag is None and not self.board.editing_text:
             return
         side = toolbar_side(width, (viewport_w, viewport_h))
-        size_buttons(side, self.grip, self.controls.more)
+        size_buttons(side, self.grip, self.controls.delete, self.controls.more)
         self.grip.set_visible(self.board.editing_text)
         grip_width = self.grip.get_preferred_width()[1] if self.board.editing_text else 0
         self.controls.fit_toolbar(min(width, viewport_w) - grip_width)
@@ -248,6 +257,7 @@ class PageTextOverlay:
             return
         self.item = item
         if item is None:
+            self.controls.link_popup.popdown()
             self.controls.more.set_active(False)
             self.frame.hide()
             self.view.hide()
@@ -324,6 +334,10 @@ class PageTextOverlay:
             self.board.commit_text_item(self.board.selected_text, draft)
 
     def finish(self, deselect=False, focus=True):
+        # The toolbar can unmap before GTK sends focus-out. Apply a typed
+        # size to the saved text selection while the draft is still active.
+        if self.window.get_focus() == self.controls.size_spin:
+            self.controls.size_spin.update()
         if self.board.editing_text:
             self.finish_drag()
             draft = self.controls.draft()
@@ -352,4 +366,4 @@ class PageTextOverlay:
     def owns_focus(self):
         widget = self.window.get_focus()
         return widget and (widget is self.view or widget.is_ancestor(self.frame)
-                           or widget.is_ancestor(self.controls.popup))
+                           or widget.is_ancestor(self.controls.popup) or widget.is_ancestor(self.controls.link_popup))

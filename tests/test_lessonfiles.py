@@ -20,6 +20,63 @@ from pageitems import CalculatorItem, CodeItem, ImageItem, ShapeItem
 from projectfile import load_project
 
 
+class RecoveryRetentionTests(unittest.TestCase):
+    def test_launch_keeps_only_requested_expired_recovery_until_next_cleanup(self):
+        from lessonfiles import prune_recovery
+        with tempfile.TemporaryDirectory() as tmp:
+            directory = Path(tmp)
+            chosen = directory / "Lesson 2023-02-03 04-05-06 1234abcd.lb"
+            other = directory / "Lesson 2023-02-03 04-05-06 1234abce.lessonboard"
+            for path in (chosen, other):
+                path.write_bytes(b"recovery")
+                os.utime(path, (1, 1))
+            prune_recovery(directory, str(chosen))
+            self.assertEqual(chosen.read_bytes(), b"recovery")
+            self.assertFalse(other.exists())
+            prune_recovery(directory)
+            self.assertFalse(chosen.exists())
+
+    def test_older_than_90_days_only_generated_files(self):
+        from lessonfiles import prune_recovery, RECOVERY_LIFETIME
+        with tempfile.TemporaryDirectory() as tmp:
+            directory = Path(tmp) / "recovery"
+            prune_recovery(directory)
+            directory.mkdir()
+            now = 1800000000
+            def sample(name, age=RECOVERY_LIFETIME + 1):
+                path = directory / name
+                path.write_bytes(b"test")
+                os.utime(path, (now - age, now - age))
+                return path
+            stem = "Lesson 2023-02-03 04-05-06 1234abcd"
+            old = [sample(stem + ext) for ext in (".lb", ".lessonboard")]
+            kept = [sample("My " + stem + ".lb", RECOVERY_LIFETIME),
+                    sample("New " + stem + ".lb", 1), sample("My lesson.lb"),
+                    sample(stem + ".pdf"), sample("../" + stem + ".lb")]
+            with patch("lessonfiles.time.time", return_value=now):
+                prune_recovery(directory)
+            self.assertFalse(any(p.exists() for p in old))
+            self.assertTrue(all(p.exists() for p in kept))
+
+    @unittest.skipIf(sys.platform == "win32", "symlink permissions vary")
+    def test_no_symlink_traversal(self):
+        from lessonfiles import prune_recovery
+        with tempfile.TemporaryDirectory() as tmp:
+            directory = Path(tmp) / "recovery"
+            directory.mkdir()
+            name = "Lesson 2023-02-03 04-05-06 1234abcd.lb"
+            target = Path(tmp) / name
+            target.touch()
+            os.utime(target, (1, 1))
+            (directory / name).symlink_to(target)
+            linked = Path(tmp) / "linked"
+            linked.symlink_to(Path(tmp), target_is_directory=True)
+            prune_recovery(directory)
+            prune_recovery(linked)
+            self.assertTrue(target.exists())
+            self.assertTrue((directory / name).is_symlink())
+
+
 @unittest.skipUnless(Gtk.init_check()[0], "requires a GTK display")
 class LessonFileTests(unittest.TestCase):
     def setUp(self):
@@ -39,6 +96,26 @@ class LessonFileTests(unittest.TestCase):
         self.addCleanup(w.destroy)
         return w
 
+    def test_startup_can_open_an_expired_recovery_project(self):
+        from documents import BlankDocument
+        from lessonboard import LessonApp
+        from projectfile import save_project
+
+        folder = self.w.files.directory
+        folder.mkdir()
+        path = folder / "Lesson 2023-02-03 04-05-06 1234abcd.lb"
+        save_project(path, [(BlankDocument(160, 120, (1, 1, 1)), 0, [], {})], 0)
+        os.utime(path, (1, 1))
+        app = LessonApp()
+        app.initial_paths = [str(path)]
+        with patch("lessonboard.LessonWindow", return_value=self.w):
+            app.do_activate()
+        self.wait(lambda: not self.w.importing)
+        self.w.executor.submit(lambda: None).result(timeout=5)
+        self.assertEqual(len(self.w.pages), 1)
+        self.assertIsNone(self.w.files.path)
+        self.assertTrue(path.is_file())
+
     def wait(self, predicate):
         end = time.monotonic() + 6
         while not predicate():
@@ -55,6 +132,40 @@ class LessonFileTests(unittest.TestCase):
         self.wait(lambda: w.chooser.get_filename() == str(self.folder / name))
         w.chooser.response(Gtk.ResponseType.ACCEPT)
         self.wait(lambda: w.chooser is None and not w.files.progress)
+
+    def test_help_copies_only_latest_report_and_opens_separate_folder(self):
+        from diagnostics import Reports
+        w = self.w
+        w.reports = Reports(self.folder, "test")
+
+        def options():
+            w.actions_button.set_active(True)
+            items = w.actions_button.get_popover().get_child().get_children()
+            self.assertIs(items[-2].get_children()[0], w.about_button)
+            self.assertEqual(items[-1].get_label(), "Help")
+            items[-1].set_active(True)
+            return items[-1].get_popover().get_child().get_children()
+
+        copy, folder = options()
+        self.assertFalse(copy.get_sensitive())
+        if sys.platform == "win32":
+            with patch("os.startfile") as launch:
+                folder.clicked()
+                launch.assert_called_once_with(str(w.reports.path.parent))
+        else:
+            with patch("lessonboard.Gio.AppInfo.launch_default_for_uri_async") as launch:
+                folder.clicked()
+                self.assertEqual(launch.call_args.args[0], w.reports.path.parent.as_uri())
+        self.assertNotEqual(w.reports.path.parent, w.files.directory)
+        w.reports.exception(RuntimeError, None)
+        copy, folder = options()
+        self.assertTrue(copy.get_sensitive())
+        w.reports.exception(ValueError, None)
+        with patch("lessonboard.Gtk.Clipboard.get") as clipboard:
+            copy.clicked()
+            clipboard.return_value.set_text.assert_called_once_with(w.reports.read(), -1)
+        self.assertNotIn("RuntimeError", w.reports.read())
+        self.assertFalse(w.actions_button.get_active())
 
     @patch("updates.check", return_value=None)
     def test_manual_update_check(self, check):
@@ -104,6 +215,32 @@ class LessonFileTests(unittest.TestCase):
         w.files.progress.emit("key-press-event", event)
         self.assertIsNone(w.files.progress)
         self.assertEqual(self.pdf.read_bytes(), b"original")
+
+    def test_import_closed_without_response_releases_the_window(self):
+        w = self.w
+        w.add_blank_page()
+        w.choose_files()
+        self.wait(lambda: w.chooser and w.chooser.get_mapped())
+        w.chooser.destroy()
+        self.assertIsNone(w.chooser)
+        self.assertIsNone(Gtk.grab_get_current())
+        w.choose_files(insert=True)
+        self.wait(lambda: w.chooser and w.chooser.get_mapped())
+        w.chooser.response(Gtk.ResponseType.CANCEL)
+        w.timer_button.clicked()
+        self.wait(lambda: w.timers.settings and w.timers.settings.popup.get_mapped())
+        w.timers.settings.close()
+        self.wait(lambda: not w.timers.settings and not Gtk.grab_get_current())
+
+    def test_timer_replaces_add_menu(self):
+        w = self.w
+        w.add_blank_page()
+        w.add_page_button.set_active(True)
+        self.wait(lambda: w.add_page_button.get_popover().get_mapped())
+        w.timer_button.clicked()
+        self.wait(lambda: w.timers.settings and w.timers.settings.popup.get_mapped())
+        self.assertFalse(w.add_page_button.get_popover().get_mapped())
+        self.assertFalse(w.add_page_button.get_active())
 
     def test_shared_folder_survives_restart_cancel_and_missing_drive(self):
         w = self.w

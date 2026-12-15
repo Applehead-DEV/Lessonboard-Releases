@@ -135,6 +135,48 @@ class ShapeGeometryTests(unittest.TestCase):
 
 @unittest.skipUnless(Gtk.init_check()[0], "requires a GTK display")
 class ShapeWindowTests(unittest.TestCase):
+    def test_outline_width_per_shape_after_tool_switch_and_restart(self):
+        import os
+        from tempfile import TemporaryDirectory
+        from unittest.mock import patch
+        from lessonboard import LessonWindow
+
+        folder = self.enterContext(TemporaryDirectory())
+        self.enterContext(patch.dict(os.environ, XDG_CONFIG_HOME=folder))
+
+        def place(w, kind):
+            w.shape_choices[kind].clicked()
+            x, y, width, height = w.board._geometry()
+            w.board._begin(None, x + width/2, y + height/2)
+            w.board._end(None, 0, 0)
+            return w.board.selected_shape.line * width
+
+        widths = {kind: i + 7 for i, kind in enumerate(SHAPES)}
+        w = LessonWindow(None)
+        self.addCleanup(w.destroy)
+        w.add_blank_page()
+        w.brush_size.set_value(3)
+        for kind, width in widths.items():
+            self.assertAlmostEqual(place(w, kind), 3)
+            w.width_button.set_active(True)
+            spin = w.width_button.get_popover().get_child().get_children()[0]
+            spin.set_value(width)
+            w.width_button.set_active(False)
+            w.select_tool("pen")
+            self.assertEqual(w.board._width, 3)
+            self.assertAlmostEqual(place(w, kind), width, msg=kind)
+        w.destroy()
+
+        reopened = LessonWindow(None)
+        self.addCleanup(reopened.destroy)
+        reopened.add_blank_page()
+        reopened.brush_size.set_value(5)
+        reopened.board.set_zoom(2)
+        for kind, width in widths.items():
+            self.assertAlmostEqual(place(reopened, kind), width, msg=kind)
+        reopened.select_tool("line")
+        self.assertEqual(reopened.board._width, 5)
+
     def test_shape_colors_after_restart(self):
         import os
         from tempfile import TemporaryDirectory

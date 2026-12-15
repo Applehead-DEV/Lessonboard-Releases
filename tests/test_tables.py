@@ -183,8 +183,9 @@ class TableInteractionTests(TestCase):
         self.w.undo()
         self.assertAlmostEqual(self.w.prefs.table_cell_size[0], item.width/4)
         self.w.redo()
-        self.tool.style(resized, None, fill="#11223380", line_color="#889900", border_color="#123456cc")
-        self.tool.style(self.tool.selected(), (0, 0, 0, 0), fill="#ffff00", line_color="#aabbcc")
+        self.tool.style(resized, None, fill="#11223380", line_color="#889900", border_color="#123456cc",
+                        line_width=4, border_width=0)
+        self.tool.style(self.tool.selected(), (0, 0, 0, 0), fill="#ffff00", line_color="#aabbcc", line_width=2)
         self.tool.place(8, 8)
         self.b.cancel_placement()
         self.w.destroy()
@@ -204,6 +205,8 @@ class TableInteractionTests(TestCase):
         self.assertEqual(new.fills, ("#11223380",)*8)
         self.assertEqual(new.line_color(0, 0), "#889900")
         self.assertEqual(new.border_color(), "#123456cc")
+        self.assertEqual(new.line_size(0, 0), 4)
+        self.assertEqual(new.border_size(), 0)
         w.tables.style(new, None, fill=None, line_color=None, border_color=None)
         w.destroy()
         reset = Preferences()
@@ -214,10 +217,11 @@ class TableInteractionTests(TestCase):
         prefs = Preferences()
         prefs.path.parent.mkdir(parents=True, exist_ok=True)
         prefs.path.write_text("[board]\ntable_rows = -1\ntable_cols = 90\ntable_cell_size = nan 1\n"
-                              "table_fill = #fffff\naxes_outline = broken\ncircle_fill = None\n")
+                              "table_line_width = -1\ntable_border_width = 9\ntable_fill = #fffff\naxes_outline = broken\ncircle_fill = None\n")
         fresh = Preferences()
         self.assertEqual((fresh.table_rows, fresh.table_cols), (3, 3))
         self.assertIsNone(fresh.table_cell_size)
+        self.assertEqual((fresh.table_line_width, fresh.table_border_width), (1, 1))
         self.assertFalse(fresh.table_fill or fresh.axes_outline or fresh.circle_fill)
         geo = (0, 0, 960, 540)
         table = TableItem.at_point((0, 0), geo, 8, 8, (.3, .15))
@@ -357,6 +361,18 @@ class TableInteractionTests(TestCase):
         self.w.redo()
         self.assertEqual(self.b.visible_items()[0].cells[0][0], 'First')
 
+    def test_second_cell_keeps_draft_before_native_focus_out(self):
+        self.tool.open_cell(self.table, 1, 0)
+        self.tool.entry.set_text("First")
+        self.tool.edit(self.table, self.cell(1, 1))
+        self.assertEqual(self.tool.item.cells[1][0], "First")
+        self.assertEqual((self.tool.row, self.tool.col), (1, 1))
+        self.tool.entry.set_text("Second")
+        self.tool.finish()
+        self.assertEqual(self.b.visible_items()[0].cells[1][:2], ("First", "Second"))
+        self.w.undo()
+        self.assertEqual(self.b.visible_items()[0].cells[1][:2], ("First", ""))
+
     def test_tap_between_cells_and_drag_without_edit(self):
         self.tap(*self.cell(1, 0))
         self.tap(*self.cell(1, 0))
@@ -452,6 +468,39 @@ class TableInteractionTests(TestCase):
         next(c for c in buttons if c.get_label() == "Reset to theme").clicked()
         self.assertEqual(self.tool.selected().fills, ())
         self.assertEqual(self.tool.selected().cells[1][1], "Note")
+
+    def test_line_menu_ignores_inside_contact_and_releases_outside_touch(self):
+        from tabletool import _outside_touch
+        while Gtk.events_pending():
+            Gtk.main_iteration_do(False)
+        self.tool.lines.clicked()
+        popup = self.tool.line_panel
+        self.assertIs(Gtk.grab_get_current(), popup)
+        spin = popup.get_child().get_children()[1].get_children()[1]
+        event = SimpleNamespace(type=Gdk.EventType.TOUCH_BEGIN)
+        with patch.object(Gtk, "get_event_widget", return_value=spin):
+            self.assertFalse(_outside_touch(popup, event))
+        self.assertTrue(popup.get_mapped())
+        with patch.object(Gtk, "get_event_widget", return_value=self.b):
+            self.assertTrue(_outside_touch(popup, event))
+        self.assertFalse(popup.get_mapped())
+        self.assertIsNone(Gtk.grab_get_current())
+        self.tool.lines.clicked()
+        self.assertTrue(popup.get_mapped())
+        self.tool.lines.hide()
+        self.assertFalse(popup.get_mapped())
+        self.assertIsNone(Gtk.grab_get_current())
+
+    def test_color_dialog_does_not_reopen_hidden_line_menu(self):
+        while Gtk.events_pending():
+            Gtk.main_iteration_do(False)
+        self.tool.lines.clicked()
+        popup = self.tool.line_panel
+        popup.get_child().get_children()[1].get_children()[2].clicked()
+        self.tool.lines.hide()
+        self.w.color_dialog.response(Gtk.ResponseType.CANCEL)
+        self.assertFalse(popup.get_visible())
+        self.assertIsNone(Gtk.grab_get_current())
 
     def test_line_menu_keeps_unselected_edges_and_undo(self):
         self.tap(*self.cell(1, 1))

@@ -10,6 +10,8 @@ from gi.repository import Gdk, GLib, Gtk, Pango, PangoCairo
 from codeitem import (MAX_SYNTAX_LINE, SnippetWidths, configure_syntax, effective_theme,
                       source_api)
 from pageitems import ItemChange
+from texteditor import TouchSelection
+from touchkeyboard import is_cursor_handle
 
 
 # Match GtkTextBuffer paragraph separators, including CRLF from Windows.
@@ -98,6 +100,7 @@ class CodeEditor:
     def _create(self, source):
         from codecompletion import CodeCompletion
         self.view = source_view_type(source)()
+        self.touch_selection = TouchSelection(self.view, self.overlay)
         self.completion = CodeCompletion(self.view)
         self.view.set_monospace(True)
         context = self.view.get_pango_context()
@@ -141,6 +144,9 @@ class CodeEditor:
             return
         event = gesture.get_last_event(gesture.get_current_sequence())
         target = Gtk.get_event_widget(event) if event else None
+        # GTK parents touch selection handles directly to the window.
+        if self.window.keyboard.owns(target) or is_cursor_handle(target):
+            return
         if target is None:
             return
         # Popovers and combo menus may own separate GTK windows.
