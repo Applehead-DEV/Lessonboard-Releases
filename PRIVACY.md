@@ -1,6 +1,6 @@
 # Lessonboard privacy policy
 
-This policy covers Lessonboard 0.3.0 for Windows and Linux.
+This policy covers Lessonboard 0.3.1 for Windows and Linux.
 
 ## Lessons and local files
 

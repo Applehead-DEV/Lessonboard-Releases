@@ -105,3 +105,75 @@ class UpdateTests(TestCase):
         extra.unlink()
         update(other)
         self.assertEqual(updates.windows_slot(current), other)
+
+
+class WindowsTrustTests(TestCase):
+    def setUp(self):
+        from unittest.mock import Mock
+        self.api = Mock()
+        self.codes = [200]
+        self.target = "https://release-assets.githubusercontent.com/file?token=a%2Fb"
+        self.chunks = [b'{"a":', b'1}', b'']
+        self.api.WinHttpQueryHeaders.side_effect = self.header
+        self.api.WinHttpReadData.side_effect = self.read
+        native = patch('windowsupdate._api', return_value=self.api)
+        native.start()
+        self.addCleanup(native.stop)
+        windows = patch.object(updates.sys, "platform", "win32")
+        windows.start()
+        self.addCleanup(windows.stop)
+
+    def header(self, request, query, name, buf, size, index):
+        buf._obj.value = self.target if query == 33 else self.codes.pop(0)
+
+    def read(self, request, data, size, count):
+        import ctypes
+        chunk = self.chunks.pop(0)
+        assert len(chunk) <= size
+        ctypes.memmove(data, chunk, len(chunk))
+        count._obj.value = len(chunk)
+
+    def test_secure_download_and_short_reads(self):
+        self.codes = [302, 200]
+        with updates._open(updates.RELEASES + '/download/v0.3.0/' + updates.WINDOWS) as response:
+            self.assertEqual(response.read(100), b'{"a":1}')
+        self.assertEqual(self.api.WinHttpCloseHandle.call_count, 5)
+        self.assertEqual(self.api.WinHttpOpen.call_args.args[1], 4)
+        self.assertEqual(self.api.WinHttpOpenRequest.call_args.args[2], '/file?token=a%2Fb')
+        for call in self.api.WinHttpOpenRequest.call_args_list:
+            self.assertEqual(call.args[-1], 0x800000)
+        for call in self.api.WinHttpSetOption.call_args_list:
+            self.assertEqual((call.args[1], call.args[2]._obj.value), (63, 3))
+
+    def test_untrusted_redirect_never_connected(self):
+        for url in ("http://github.com/file", "https://github.com.example.org/file",
+                    "https://github.com@other.test/file", "https://github.com:9999/file",
+                    "https://api.github.com/file"):
+            self.api.reset_mock()
+            self.codes = [302]
+            self.target = url
+            with self.assertRaisesRegex(ValueError, 'Unexpected GitHub'):
+                with updates._open(updates.RELEASES):
+                    self.fail('unexpected response')
+            self.assertEqual(self.api.WinHttpConnect.call_count, 1)
+            self.assertEqual(self.api.WinHttpCloseHandle.call_count, 3)
+
+    def test_certificate_failure_is_specific_and_fails_closed(self):
+        from windowsupdate import _failure
+        self.api.WinHttpSendRequest.side_effect = _failure(12175)
+        with self.assertRaisesRegex(ValueError, 'certificate chain'):
+            updates.check()
+        self.api.WinHttpConnect.assert_called_once()
+        self.api.WinHttpReadData.assert_not_called()
+        self.assertEqual(self.api.WinHttpCloseHandle.call_count, 3)
+
+    def test_http_error_and_redirect_loop(self):
+        from urllib.error import HTTPError
+        self.codes = [403]
+        with self.assertRaises(HTTPError) as exc:
+            updates.check()
+        self.assertEqual(exc.exception.code, 403)
+        self.codes = [302] * 6
+        self.target = updates.API
+        with self.assertRaisesRegex(ValueError, 'Too many redirects'):
+            updates.check()

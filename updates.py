@@ -13,7 +13,7 @@ from urllib.parse import urlsplit
 from urllib.request import HTTPRedirectHandler, Request, build_opener, HTTPSHandler
 from zipfile import ZipFile
 
-VERSION = "0.3.0"
+VERSION = "0.3.1"
 REPO = "Applehead-DEV/Lessonboard-Releases"
 RELEASES = f"https://github.com/{REPO}/releases"
 # Pin the repository identity even if its name is recycled.
@@ -21,19 +21,22 @@ API = "https://api.github.com/repositories/1494339711/releases/latest"
 WINDOWS = "Lessonboard-Windows-x64.zip"
 LINUX = "Lessonboard-x86_64.AppImage"
 MAX_BYTES = 512 * 1024**2
+DOWNLOAD_HOSTS = {"github.com", "release-assets.githubusercontent.com", "objects.githubusercontent.com"}
 
 
 class ReleaseRedirect(HTTPRedirectHandler):
     def redirect_request(self, req, fp, code, msg, headers, newurl):
         url = urlsplit(newurl)
-        if url.scheme != "https" or url.netloc not in {
-            "github.com", "release-assets.githubusercontent.com", "objects.githubusercontent.com"
-        }:
+        if url.scheme != "https" or url.netloc not in DOWNLOAD_HOSTS:
             raise ValueError("Unexpected GitHub download location.")
         return super().redirect_request(req, fp, code, msg, headers, newurl)
 
 
 def _open(url):
+    if sys.platform == "win32":
+        from windowsupdate import open_url
+        hosts = {"api.github.com"} if url == API else DOWNLOAD_HOSTS
+        return open_url(url, f"Lessonboard/{VERSION}", hosts)
     ctx = ssl.create_default_context()
     # The AppImage overlays /usr. Use the desktop's certificate bundle.
     if sys.platform == "linux":

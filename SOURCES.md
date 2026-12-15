@@ -1,4 +1,4 @@
-# Dependency sources for Lessonboard 0.3.0
+# Dependency sources for Lessonboard 0.3.1
 
 ## Linux
 

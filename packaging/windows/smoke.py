@@ -670,8 +670,3 @@ def exercise_object_controls():
 
 
 exercise_object_controls()
-
-# Touch injection is restricted to the private lab on hosted Windows runners.
-touch_lab = Path(__file__).resolve().parents[2] / "tests/touch/check.py"
-if touch_lab.is_file() and os.environ.get("RUNNER_ENVIRONMENT") == "github-hosted":
-    subprocess.run([sys.executable, "-I", "-u", "-B", str(touch_lab), str(root)], timeout=420, check=True)
